@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Discover and selectively execute AWS learning labs. Python 3, Git Bash required for --run."""
+import argparse
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+
+def metadata(path):
+    """Read only the known flat fields and inline lists in lab.yaml; fail closed for execution."""
+    result = {}
+    section = ''
+    if not path.is_file():
+        return result
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if not line.startswith(' ') and line.endswith(':'):
+            section = line[:-1].strip()
+            continue
+        match = re.match(r'^\s*([\w-]+):\s*(.*?)\s*$', line)
+        if not match:
+            continue
+        key, value = match.groups()
+        if not line.startswith(' '):
+            section = ''
+        field = f'{section}.{key}' if section and line.startswith(' ') else key
+        if value.startswith('[') and value.endswith(']'):
+            result[field] = [v.strip().strip('"\'') for v in value[1:-1].split(',') if v.strip()]
+        else:
+            result[field] = value.strip('"\'')
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog='run-labs',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            'Discover AWS learning labs anywhere under labs/**/scripts/run.sh.\n'
+            'Preview matches by default; nothing runs unless you add --run.'
+        ),
+        epilog=(
+            'EXAMPLES (run from repository root)\n'
+            '  bin/run-labs                              List all runnable labs\n'
+            '  bin/run-labs --match "*region*"           Match lab names or nested paths\n'
+            '  bin/run-labs --match "week-1/*"          Match a hierarchy\n'
+            '  bin/run-labs --tag regions               Match a topic in lab.yaml\n'
+            '  bin/run-labs --service ec2 --status draft\n'
+            '                                            Combine metadata filters\n'
+            '  bin/run-labs --mutation read-only --run  Run only read-only labs\n'
+            '  bin/run-labs --tag regions --run         Execute matching labs\n'
+            '\nHOW SELECTION WORKS\n'
+            '  --match uses shell-style globs; quote * patterns in Git Bash.\n'
+            '  --tag and --service match exact metadata values, not substrings.\n'
+            '  Repeating a filter requires ALL values; different filters combine with AND.\n'
+            '  Only directories containing scripts/run.sh are runnable. Nesting is allowed.\n'
+            '  Missing optional metadata does not invalidate a lab, but cannot match\n'
+            '  a filter for that field.\n'
+            '\nEXECUTION AND EVIDENCE\n'
+            '  --run executes sequentially. Unknown or non-read-only mutation blocks\n'
+            '  the entire batch unless --allow-mutation is explicitly supplied.\n'
+            '  Review scripts and costs before running; metadata is not a safety proof.\n'
+            '  Output goes to $COLLAB_DOWNLOAD or ../.dx beside the repository.\n'
+            '  Each batch contains per-lab stdout/stderr/exit and report.txt/json.\n'
+            '  A zero runner exit does not prove every internal AWS call succeeded.\n'
+            '  Repository root comes from git rev-parse; use --root to override.\n'
+            '  Run `bin/run-labs --help` for this guide.'
+        ),
+    )
+    selection = p.add_argument_group('selection (preview only unless --run)')
+    selection.add_argument('--root', type=Path, metavar='PATH', help='Explicit repository root; default: Git root of current directory')
+    selection.add_argument('--match', default='*', metavar='GLOB', help='Glob for lab name or relative path (default: *)')
+    selection.add_argument('--tag', action='append', default=[], metavar='TOPIC', help='Require a topics entry; repeatable')
+    selection.add_argument('--service', action='append', default=[], metavar='SERVICE', help='Require a services entry; repeatable')
+    selection.add_argument('--status', metavar='STATUS', help='Match status, e.g. draft')
+    selection.add_argument('--cost', metavar='COST', help='Match execution.cost, e.g. zero-expected')
+    selection.add_argument('--mutation', metavar='MODE', help='Match execution.mutation, e.g. read-only')
+    execution = p.add_argument_group('execution (explicit opt-in)')
+    execution.add_argument('--run', action='store_true', help='Execute selected lab scripts sequentially')
+    execution.add_argument('--allow-mutation', action='store_true', help='Permit non-read-only or unclassified labs with --run')
+    args = p.parse_args()
+    if args.root:
+        root = args.root.resolve()
+    else:
+        try:
+            discovered = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=Path.cwd(), capture_output=True, text=True, check=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            p.error('Cannot locate Git repository root; use --root to specify it')
+        root = Path(discovered).resolve()
+    labs_dir = root / 'labs'
+    if not labs_dir.is_dir():
+        p.error(f'No labs directory under {root}; run from repository root or pass --root')
+    found = []
+    for script in sorted(labs_dir.rglob('scripts/run.sh')):
+        if script.is_symlink() or not script.is_file() or any(x.is_symlink() for x in script.relative_to(root).parents if (root / x).exists()):
+            continue
+        lab_dir = script.parent.parent
+        rel = lab_dir.relative_to(labs_dir).as_posix()
+        data = metadata(lab_dir / 'lab.yaml')
+        if not (fnmatch.fnmatch(rel, args.match) or fnmatch.fnmatch(lab_dir.name, args.match)):
+            continue
+        if any(t not in data.get('topics', []) for t in args.tag):
+            continue
+        if any(s not in data.get('services', []) for s in args.service):
+            continue
+        if any(getattr(args, k) and data.get('execution.' + k if k in ('cost', 'mutation') else k) != getattr(args, k) for k in ('status', 'cost', 'mutation')):
+            continue
+        found.append((rel, script, data))
+    print(f'Repository: {root}\nMatching runnable labs: {len(found)}')
+    for rel, _, d in found:
+        print(f'  {rel}  status={d.get("status", "unknown")}  mutation={d.get("execution.mutation", "unknown")}  cost={d.get("execution.cost", "unknown")}  topics={",".join(d.get("topics", []))}')
+    if not args.run:
+        print('Preview only. Add --run to execute.')
+        return 0
+    if not found:
+        print('Nothing to run.')
+        return 0
+    if not args.allow_mutation:
+        unsafe = [rel for rel, _, d in found if d.get('execution.mutation') != 'read-only']
+        if unsafe:
+            print('BLOCKED: non-read-only or unclassified labs: ' + ', '.join(unsafe), file=sys.stderr)
+            print('Narrow selection or explicitly use --allow-mutation after reviewing scripts.', file=sys.stderr)
+            return 2
+    base = Path(os.environ.get('COLLAB_DOWNLOAD') or (root.parent / '.dx')).resolve()
+    if base == root or root in base.parents:
+        print('BLOCKED: evidence destination must be outside repository', file=sys.stderr)
+        return 2
+    base.mkdir(parents=True, exist_ok=True)
+    batch = base / ('lab-batch-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + f'-{os.getpid()}')
+    batch.mkdir()
+    results = []
+    print(f'Evidence: {batch}', flush=True)
+    for i, (rel, script, d) in enumerate(found, 1):
+        safe = re.sub(r'[^a-zA-Z0-9_.-]', '_', rel)
+        print(f'[{i}/{len(found)}] Running {rel}...', flush=True)
+        try:
+            with (batch / f'{safe}.stdout.txt').open('w', encoding='utf-8') as out, (batch / f'{safe}.stderr.txt').open('w', encoding='utf-8') as err:
+                rc = subprocess.run(['bash', str(script)], cwd=root, stdout=out, stderr=err, check=False).returncode
+        except OSError as exc:
+            rc = 127
+            (batch / f'{safe}.stderr.txt').write_text(str(exc) + '\n', encoding='utf-8')
+        (batch / f'{safe}.exit.txt').write_text(str(rc) + '\n', encoding='utf-8')
+        results.append({'lab': rel, 'exit': rc, 'stdout': f'{safe}.stdout.txt', 'stderr': f'{safe}.stderr.txt', 'metadata': d})
+        print(f'  exit={rc}', flush=True)
+    (batch / 'report.json').write_text(json.dumps({'repository': str(root), 'results': results}, indent=2) + '\n', encoding='utf-8')
+    failed = [r for r in results if r['exit'] != 0]
+    with (batch / 'report.txt').open('w', encoding='utf-8') as f:
+        f.write(f'Repository: {root}\nSelected: {len(results)}\nFailed: {len(failed)}\n')
+        for r in results:
+            f.write(f'{r["lab"]}: exit={r["exit"]} stdout={r["stdout"]} stderr={r["stderr"]}\n')
+        f.write('Inspect each lab-specific evidence directory and report for internal API failures; a zero runner exit alone is not proof all lab steps succeeded.\n')
+    print(f'Completed: {len(results) - len(failed)}/{len(results)} runners returned zero. Report: {batch / "report.txt"}')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
