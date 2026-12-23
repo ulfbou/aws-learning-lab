@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AWS Learning Lab metadata v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "title", "status", "type", "services", "topics", "execution", "learning", "dependencies", "artifacts"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"},
+    "title": {"type": "string", "minLength": 1},
+    "status": {"enum": ["draft", "runnable", "verified", "published", "archived"]},
+    "type": {"enum": ["lab", "scenario"]},
+    "services": {"$ref": "#/$defs/slugs"},
+    "topics": {"$ref": "#/$defs/slugs"},
+    "execution": {
+      "type": "object", "additionalProperties": false,
+      "required": ["account_context", "mutation", "cost", "cleanup"],
+      "properties": {
+        "account_context": {"enum": ["none", "personal", "shared-course", "organization-member", "organization-management"]},
+        "mutation": {"enum": ["none", "read-only", "create-owned", "modify-owned", "destructive-owned", "org-admin"]},
+        "cost": {"enum": ["zero-expected", "negligible-expected", "billable"]},
+        "cleanup": {"enum": ["none", "script", "manual"]}
+      }
+    },
+    "learning": {
+      "type": "object", "additionalProperties": false, "required": ["domains", "prerequisites"],
+      "properties": {"domains": {"$ref": "#/$defs/slugs"}, "prerequisites": {"$ref": "#/$defs/slugs"}}
+    },
+    "dependencies": {
+      "type": "object", "additionalProperties": false, "required": ["runtime", "produces", "consumes"],
+      "properties": {"runtime": {"$ref": "#/$defs/slugs"}, "produces": {"$ref": "#/$defs/slugs"}, "consumes": {"$ref": "#/$defs/slugs"}}
+    },
+    "artifacts": {
+      "type": "object", "additionalProperties": false, "required": ["page", "publish_path"],
+      "properties": {"page": {"type": ["string", "null"]}, "publish_path": {"type": ["string", "null"]}}
+    },
+    "verified": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "required": ["definition_commit", "date_utc", "evidence_sha256", "evidence_id"],
+      "properties": {
+        "definition_commit": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "date_utc": {"type": "string", "format": "date-time"},
+        "evidence_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "evidence_id": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "$defs": {"slugs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"}}}
+}

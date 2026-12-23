@@ -1,0 +1,20 @@
+# Local configuration and evidence
+.local/
+.evidence/
+.env
+.env.*
+!.env.example
+*.stdout
+*.stderr
+*.log
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+# Local DX transfers
+.dx/
+# Editor/OS
+.DS_Store
+Thumbs.db
+.kiro/

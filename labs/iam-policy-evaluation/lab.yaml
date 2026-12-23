@@ -1,0 +1,22 @@
+schema_version: 1
+id: iam-policy-evaluation
+title: IAM policy evaluation
+status: draft
+type: lab
+services: [iam, s3]
+topics: [explicit-deny, implicit-deny, policy-simulator]
+execution:
+  account_context: personal
+  mutation: read-only
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [secure-architectures]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null
