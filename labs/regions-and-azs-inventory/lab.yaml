@@ -1,0 +1,22 @@
+schema_version: 1
+id: regions-and-azs-inventory
+title: Regions and Availability Zones inventory
+status: draft
+type: lab
+services: [ec2, sts]
+topics: [regions, availability-zones, local-zones, opt-in-regions, zone-id]
+execution:
+  account_context: organization-member
+  mutation: read-only
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [global-infrastructure]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null

@@ -1,0 +1,22 @@
+schema_version: 1
+id: regional-service-availability
+title: Regional service availability
+status: draft
+type: lab
+services: [dynamodb, lambda, rds]
+topics: [regions, service-availability, region-selection, service-control-policy]
+execution:
+  account_context: organization-member
+  mutation: read-only
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [global-infrastructure]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null
