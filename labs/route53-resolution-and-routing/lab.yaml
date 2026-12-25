@@ -1,0 +1,22 @@
+schema_version: 1
+id: route53-resolution-and-routing
+title: Route 53 resolution and routing
+status: draft
+type: lab
+services: [route53, vpc]
+topics: [dns, alias-record, routing-policies, private-hosted-zone, split-horizon, failover]
+execution:
+  account_context: none
+  mutation: none
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [resilient-architectures, secure-architectures]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null

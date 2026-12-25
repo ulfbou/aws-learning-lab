@@ -1,0 +1,467 @@
+{
+  "name": "vpc-cidr-subnet-design (eu-north-1 AZ IDs as labels; reference ranges only)",
+  "defaults": {
+    "az_required": 2,
+    "headroom": 0.3
+  },
+  "designs": [
+    {
+      "vpc_cidrs": [
+        "10.20.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "192.168.0.0/16"
+        ],
+        "other-vpc": [
+          "10.30.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.20.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.20.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "private-a",
+          "cidr": "10.20.16.0/20",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "private-b",
+          "cidr": "10.20.32.0/20",
+          "az": "eun1-az2",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.20.64.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 100
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.20.65.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 100
+        }
+      ],
+      "id": "C0",
+      "question": "Reference: three tiers over two AZs, private tiers sized for growth. Any finding?",
+      "expect": [],
+      "why": "Control for C1 to C8. Public subnets are small because only load balancers, NAT gateways and bastion-style hosts live there."
+    },
+    {
+      "vpc_cidrs": [
+        "10.20.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "192.168.0.0/16"
+        ],
+        "other-vpc": [
+          "10.30.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.20.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.20.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "private-a",
+          "cidr": "10.20.16.0/28",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 20
+        },
+        {
+          "name": "private-b",
+          "cidr": "10.20.32.0/20",
+          "az": "eun1-az2",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.20.64.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 100
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.20.65.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 100
+        }
+      ],
+      "id": "C1",
+      "question": "A /28 private subnet where 20 hosts are needed.",
+      "expect": [
+        "insufficient-hosts"
+      ],
+      "why": "A /28 has 16 addresses and 11 usable after the 5 reserved ones. The fix is a new, larger subnet and a migration (resizing a subnet was not confirmed in the pages read; a VPC CIDR block cannot be resized, which is documented)."
+    },
+    {
+      "vpc_cidrs": [
+        "10.20.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "192.168.0.0/16"
+        ],
+        "other-vpc": [
+          "10.30.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.20.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.20.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "private-a",
+          "cidr": "10.20.16.0/20",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "private-b",
+          "cidr": "10.20.32.0/20",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.20.64.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 100
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.20.65.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 100
+        }
+      ],
+      "id": "C2",
+      "question": "Both private subnets are placed in the same AZ.",
+      "expect": [
+        "single-az-tier"
+      ],
+      "why": "Addressing is fine, but one AZ failure removes the whole private tier. Subnet design is where AZ spread is decided."
+    },
+    {
+      "vpc_cidrs": [
+        "10.0.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "10.0.0.0/8"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.0.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public"
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.0.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public"
+        }
+      ],
+      "id": "C3",
+      "question": "The VPC uses 10.0.0.0/16 and the office network is 10.0.0.0/8. Can they be connected?",
+      "expect": [
+        "overlap:on-prem"
+      ],
+      "why": "Overlapping ranges cannot be peered or routed. The VPC CIDR is hard to change later, so this is a day-one decision."
+    },
+    {
+      "vpc_cidrs": [
+        "10.20.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "192.168.0.0/16"
+        ],
+        "other-vpc": [
+          "10.30.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.20.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.20.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "private-a",
+          "cidr": "10.20.16.0/20",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "private-b",
+          "cidr": "10.20.32.0/20",
+          "az": "eun1-az2",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.20.64.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 100
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.99.0.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 100
+        }
+      ],
+      "id": "C4",
+      "question": "A subnet is carved from outside the VPC range.",
+      "expect": [
+        "subnet-outside-vpc"
+      ],
+      "why": "Subnets must be inside a VPC CIDR block (primary or secondary)."
+    },
+    {
+      "vpc_cidrs": [
+        "10.20.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "192.168.0.0/16"
+        ],
+        "other-vpc": [
+          "10.30.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.20.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.20.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "private-a",
+          "cidr": "10.20.16.0/20",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "private-b",
+          "cidr": "10.20.32.0/20",
+          "az": "eun1-az2",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.20.16.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 100
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.20.65.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 100
+        }
+      ],
+      "id": "C5",
+      "question": "Two subnets are given overlapping ranges.",
+      "expect": [
+        "subnet-overlap"
+      ],
+      "why": "The /20 contains the /24: AWS would reject the second subnet."
+    },
+    {
+      "vpc_cidrs": [
+        "10.0.0.0/8"
+      ],
+      "connected": {},
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.1.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public"
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.1.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public"
+        }
+      ],
+      "id": "C6",
+      "question": "A VPC CIDR of 10.0.0.0/8.",
+      "expect": [
+        "vpc-cidr-size"
+      ],
+      "why": "The largest allowed VPC block is /16. A /8 is a planning unit for a whole organization, not for one VPC."
+    },
+    {
+      "vpc_cidrs": [
+        "10.20.0.0/16"
+      ],
+      "connected": {
+        "on-prem": [
+          "192.168.0.0/16"
+        ],
+        "other-vpc": [
+          "10.30.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.20.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.20.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 40
+        },
+        {
+          "name": "private-a",
+          "cidr": "10.20.16.0/20",
+          "az": "eun1-az1",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "private-b",
+          "cidr": "10.20.32.0/20",
+          "az": "eun1-az2",
+          "tier": "private",
+          "need_hosts": 1500
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.20.64.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 200
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.20.65.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 100
+        }
+      ],
+      "id": "C7",
+      "question": "A subnet needs 200 hosts with 30% headroom, on a /24.",
+      "expect": [
+        "insufficient-hosts"
+      ],
+      "why": "A /24 has 251 usable addresses, but 200 plus 30% is 260. Headroom is a policy choice; the scenario shows how one prefix length changes the answer."
+    },
+    {
+      "vpc_cidrs": [
+        "11.0.0.0/16"
+      ],
+      "connected": {},
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "11.0.0.0/24",
+          "az": "eun1-az1",
+          "tier": "public"
+        },
+        {
+          "name": "public-b",
+          "cidr": "11.0.1.0/24",
+          "az": "eun1-az2",
+          "tier": "public"
+        }
+      ],
+      "id": "C8",
+      "question": "A VPC built from a publicly routable range (11.0.0.0/16).",
+      "expect": [
+        "non-rfc1918"
+      ],
+      "why": "AWS allows it. The risk is losing reachability to the real owners of those addresses. A warning, not an error."
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+schema_version: 1
+id: vpc-endpoint-private-access
+title: VPC endpoints and private service access
+status: draft
+type: lab
+services: [vpc, s3, secretsmanager]
+topics: [gateway-endpoint, interface-endpoint, endpoint-policy, private-dns, nat-gateway]
+execution:
+  account_context: none
+  mutation: none
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [secure-architectures]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null
