@@ -19,3 +19,5 @@ __pycache__/
 Thumbs.db
 .kiro/
 .vs/
+.github/copilot-instructions.md
+.github/instructions
