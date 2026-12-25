@@ -1,0 +1,380 @@
+{
+  "name": "vpc-endpoint-private-access (eu-north-1; bucket and endpoint ids are invented)",
+  "vpc": {
+    "region": "eu-north-1",
+    "dns_support": true,
+    "dns_hostnames": true
+  },
+  "subnets": {
+    "s-isolated": {
+      "route_table": "rtb-isolated"
+    },
+    "s-nat": {
+      "route_table": "rtb-nat"
+    },
+    "s-gw": {
+      "route_table": "rtb-gw"
+    },
+    "s-both": {
+      "route_table": "rtb-both"
+    },
+    "s-gw-restricted": {
+      "route_table": "rtb-gw-restricted"
+    }
+  },
+  "route_tables": {
+    "rtb-isolated": [
+      {
+        "dest": "10.20.0.0/16",
+        "target": "local",
+        "source": "local"
+      }
+    ],
+    "rtb-nat": [
+      {
+        "dest": "10.20.0.0/16",
+        "target": "local",
+        "source": "local"
+      },
+      {
+        "dest": "0.0.0.0/0",
+        "target": "nat-1"
+      }
+    ],
+    "rtb-gw": [
+      {
+        "dest": "10.20.0.0/16",
+        "target": "local",
+        "source": "local"
+      },
+      {
+        "dest": "pl:s3",
+        "target": "vpce-gw-s3"
+      }
+    ],
+    "rtb-both": [
+      {
+        "dest": "10.20.0.0/16",
+        "target": "local",
+        "source": "local"
+      },
+      {
+        "dest": "0.0.0.0/0",
+        "target": "nat-1"
+      },
+      {
+        "dest": "pl:s3",
+        "target": "vpce-gw-s3"
+      }
+    ],
+    "rtb-gw-restricted": [
+      {
+        "dest": "10.20.0.0/16",
+        "target": "local",
+        "source": "local"
+      },
+      {
+        "dest": "pl:s3",
+        "target": "vpce-gw-s3-restricted"
+      }
+    ]
+  },
+  "clients": {
+    "app-isolated": {
+      "subnet": "s-isolated",
+      "ip": "10.20.1.10"
+    },
+    "app-nat": {
+      "subnet": "s-nat",
+      "ip": "10.20.2.10"
+    },
+    "app-gw": {
+      "subnet": "s-gw",
+      "ip": "10.20.3.10"
+    },
+    "app-both": {
+      "subnet": "s-both",
+      "ip": "10.20.4.10"
+    },
+    "app-gw-restricted": {
+      "subnet": "s-gw-restricted",
+      "ip": "10.20.5.10"
+    }
+  },
+  "policies": {
+    "only-app-data": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Principal": "*",
+          "Action": [
+            "s3:GetObject",
+            "s3:PutObject"
+          ],
+          "Resource": "arn:aws:s3:::app-data/*"
+        }
+      ]
+    }
+  },
+  "gateway_endpoints": {
+    "vpce-gw-s3": {
+      "service": "s3",
+      "policy": null
+    },
+    "vpce-gw-s3-restricted": {
+      "service": "s3",
+      "policy": "only-app-data"
+    }
+  },
+  "interface_endpoints": {
+    "vpce-if-secrets": {
+      "service": "secretsmanager",
+      "subnets": [
+        "s-isolated"
+      ],
+      "private_dns": true,
+      "security_group": "sg-vpce"
+    },
+    "vpce-if-sqs": {
+      "service": "sqs",
+      "subnets": [
+        "s-isolated"
+      ],
+      "private_dns": false,
+      "security_group": "sg-vpce"
+    },
+    "vpce-if-kms": {
+      "service": "kms",
+      "subnets": [
+        "s-isolated"
+      ],
+      "private_dns": true,
+      "security_group": "sg-vpce-closed"
+    }
+  },
+  "security_groups": {
+    "sg-vpce": {
+      "inbound": [
+        {
+          "port": 443,
+          "cidr": "10.20.0.0/16"
+        }
+      ]
+    },
+    "sg-vpce-closed": {
+      "inbound": [
+        {
+          "port": 443,
+          "cidr": "10.99.0.0/16"
+        }
+      ]
+    }
+  },
+  "buckets": {
+    "app-data": {
+      "region": "eu-north-1"
+    },
+    "other-bucket": {
+      "region": "eu-north-1"
+    },
+    "app-data-locked": {
+      "region": "eu-north-1",
+      "require_vpce": "vpce-gw-s3"
+    },
+    "app-data-west": {
+      "region": "eu-west-1"
+    }
+  },
+  "experiments": [
+    {
+      "id": "P1",
+      "question": "A subnet with only a local route calls S3.",
+      "client": "app-isolated",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect_path": "none",
+      "expect_outcome": "no-path",
+      "why": "No NAT, no IGW and no endpoint: the public S3 address has no route.",
+      "bucket": "app-data"
+    },
+    {
+      "id": "P2",
+      "question": "A subnet with a NAT gateway calls S3.",
+      "client": "app-nat",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect_path": "nat-internet",
+      "expect_outcome": "reachable",
+      "why": "It works, over the internet path through the NAT gateway. Every byte pays the NAT per-GB processing charge.",
+      "bucket": "app-data"
+    },
+    {
+      "id": "P3",
+      "question": "A subnet with only a gateway endpoint calls S3.",
+      "client": "app-gw",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect_path": "gateway-endpoint",
+      "expect_outcome": "reachable",
+      "why": "The prefix-list route sends S3 traffic to the endpoint. No NAT is needed.",
+      "bucket": "app-data"
+    },
+    {
+      "id": "P4",
+      "question": "A subnet has both a NAT route and the gateway endpoint route.",
+      "client": "app-both",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect_path": "gateway-endpoint",
+      "expect_outcome": "reachable",
+      "why": "The prefix-list route is more specific than 0.0.0.0/0, so S3 traffic leaves the NAT path.",
+      "bucket": "app-data"
+    },
+    {
+      "id": "P5a",
+      "question": "The endpoint policy allows only app-data. Read app-data.",
+      "client": "app-gw-restricted",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect_path": "gateway-endpoint",
+      "expect_outcome": "reachable",
+      "why": "Both endpoint policy and bucket allow it.",
+      "bucket": "app-data"
+    },
+    {
+      "id": "P5b",
+      "question": "Same endpoint, read other-bucket.",
+      "client": "app-gw-restricted",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::other-bucket/reports/q1.csv",
+      "expect_path": "gateway-endpoint",
+      "expect_outcome": "blocked-endpoint-policy",
+      "why": "The endpoint policy filters every request through the endpoint, whatever the caller's IAM permissions. It is a third control next to IAM and the bucket policy.",
+      "bucket": "other-bucket"
+    },
+    {
+      "id": "P6",
+      "question": "The bucket policy requires vpce-gw-s3. Call through that endpoint.",
+      "client": "app-gw",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data-locked/reports/q1.csv",
+      "expect_path": "gateway-endpoint",
+      "expect_outcome": "reachable",
+      "why": "The request arrives through the required endpoint.",
+      "bucket": "app-data-locked"
+    },
+    {
+      "id": "P7",
+      "question": "The same bucket, called over the NAT path.",
+      "client": "app-nat",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data-locked/reports/q1.csv",
+      "expect_path": "nat-internet",
+      "expect_outcome": "blocked-bucket-policy",
+      "why": "The network path exists, but the bucket policy rejects traffic that did not come through the endpoint. Reachability is not authorization.",
+      "bucket": "app-data-locked"
+    },
+    {
+      "id": "P8",
+      "question": "Gateway endpoint only, bucket in eu-west-1.",
+      "client": "app-gw",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data-west/reports/q1.csv",
+      "expect_path": "none",
+      "expect_outcome": "no-path",
+      "why": "Documented: the S3 prefix list is regional, so traffic for another Region does not match the endpoint route and follows the default route. This subnet has none.",
+      "bucket": "app-data-west"
+    },
+    {
+      "id": "P8b",
+      "question": "Subnet with NAT and gateway endpoint, bucket in eu-west-1.",
+      "client": "app-both",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data-west/reports/q1.csv",
+      "expect_path": "nat-internet",
+      "expect_outcome": "reachable",
+      "why": "The endpoint route does not match, so the request takes the NAT path. A VPC that needs cross-Region S3 access still needs a NAT or IGW path, and pays for it.",
+      "bucket": "app-data-west"
+    },
+    {
+      "id": "P9",
+      "question": "The subnet has an S3 endpoint and calls DynamoDB.",
+      "client": "app-gw",
+      "service": "dynamodb",
+      "action": "dynamodb:GetItem",
+      "resource": "arn:aws:dynamodb:eu-north-1:111122223333:table/t",
+      "expect_path": "none",
+      "expect_outcome": "no-path",
+      "why": "A gateway endpoint is per service. No DynamoDB endpoint, no NAT: no path."
+    },
+    {
+      "id": "I1",
+      "question": "Interface endpoint with private DNS. Call Secrets Manager from an isolated subnet.",
+      "client": "app-isolated",
+      "service": "secretsmanager",
+      "action": "secretsmanager:GetSecretValue",
+      "resource": "arn:aws:secretsmanager:eu-north-1:111122223333:secret:s",
+      "expect_path": "interface-endpoint",
+      "expect_outcome": "reachable",
+      "why": "The public name resolves to endpoint ENI addresses inside the VPC."
+    },
+    {
+      "id": "I2",
+      "question": "Interface endpoint with private DNS off.",
+      "client": "app-isolated",
+      "service": "sqs",
+      "action": "sqs:SendMessage",
+      "resource": "arn:aws:sqs:eu-north-1:111122223333:q",
+      "expect_path": "none",
+      "expect_outcome": "no-path",
+      "why": "The SDK uses the public name by default and gets public IPs. The endpoint works only via its own DNS name."
+    },
+    {
+      "id": "I3",
+      "question": "Interface endpoint whose security group does not admit the VPC.",
+      "client": "app-isolated",
+      "service": "kms",
+      "action": "kms:Decrypt",
+      "resource": "arn:aws:kms:eu-north-1:111122223333:key/k",
+      "expect_path": "interface-endpoint",
+      "expect_outcome": "blocked-endpoint-sg",
+      "why": "DNS and routing are fine; the endpoint ENI drops the traffic. The failure looks like a timeout."
+    },
+    {
+      "id": "I4",
+      "question": "Private DNS on, but the VPC has DNS hostnames disabled.",
+      "client": "app-isolated",
+      "service": "secretsmanager",
+      "action": "secretsmanager:GetSecretValue",
+      "resource": "arn:aws:secretsmanager:eu-north-1:111122223333:secret:s",
+      "expect_path": "none",
+      "expect_outcome": "no-path",
+      "why": "Private DNS needs both DNS support and DNS hostnames.",
+      "vpc_override": {
+        "dns_hostnames": false
+      }
+    },
+    {
+      "id": "I5",
+      "question": "A NAT subnet calls Secrets Manager, which also has an interface endpoint.",
+      "client": "app-nat",
+      "service": "secretsmanager",
+      "action": "secretsmanager:GetSecretValue",
+      "resource": "arn:aws:secretsmanager:eu-north-1:111122223333:secret:s",
+      "expect_path": "interface-endpoint",
+      "expect_outcome": "reachable",
+      "why": "DNS decides first: the name resolves privately, so the NAT route is not used. Interface endpoints work VPC-wide, regardless of the subnet's routes."
+    }
+  ]
+}

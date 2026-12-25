@@ -1,0 +1,161 @@
+{
+  "name": "network-decision-scenario: naming",
+  "vpcs": {
+    "vpc-main": {
+      "dns_support": true,
+      "dns_hostnames": true
+    }
+  },
+  "zones": {
+    "public": {
+      "name": "example.com",
+      "records": [
+        {
+          "name": "example.com",
+          "type": "ALIAS",
+          "alias_target": {
+            "name": "alb-example.eu-north-1.elb.amazonaws.com",
+            "ips": [
+              "203.0.113.40"
+            ]
+          }
+        },
+        {
+          "name": "www.example.com",
+          "type": "CNAME",
+          "value": "example.com",
+          "ttl": 300
+        },
+        {
+          "name": "status.example.com",
+          "type": "A",
+          "value": "192.0.2.70",
+          "routing": "failover",
+          "set_id": "p",
+          "failover": "primary",
+          "health": "healthy",
+          "health_check": {
+            "interval": 30,
+            "threshold": 3
+          },
+          "ttl": 60
+        },
+        {
+          "name": "status.example.com",
+          "type": "A",
+          "value": "192.0.2.71",
+          "routing": "failover",
+          "set_id": "s",
+          "failover": "secondary",
+          "ttl": 60
+        }
+      ]
+    },
+    "private": [
+      {
+        "name": "example.com",
+        "vpcs": [
+          "vpc-main"
+        ],
+        "records": [
+          {
+            "name": "db.example.com",
+            "type": "A",
+            "value": "10.40.32.10",
+            "ttl": 60
+          }
+        ]
+      }
+    ]
+  },
+  "clients": {
+    "visitor": {
+      "where": "internet",
+      "geo": {
+        "country": "SE",
+        "continent": "EU"
+      },
+      "latency_ms": {}
+    },
+    "app": {
+      "where": "vpc-main",
+      "geo": {
+        "country": "SE",
+        "continent": "EU"
+      },
+      "latency_ms": {}
+    }
+  },
+  "experiments": [
+    {
+      "id": "M1",
+      "question": "Visitor resolves the apex.",
+      "client": "visitor",
+      "query": "example.com",
+      "expect": {
+        "answers": [
+          "203.0.113.40"
+        ]
+      },
+      "why": "An alias at the apex points at the load balancer; a CNAME could not."
+    },
+    {
+      "id": "M2",
+      "question": "Visitor resolves www (CNAME to the apex).",
+      "client": "visitor",
+      "query": "www.example.com",
+      "expect": {
+        "answers": [
+          "203.0.113.40"
+        ]
+      },
+      "why": "The CNAME is followed to the alias."
+    },
+    {
+      "id": "M3",
+      "question": "App resolves the database name inside the VPC.",
+      "client": "app",
+      "query": "db.example.com",
+      "expect": {
+        "answers": [
+          "10.40.32.10"
+        ],
+        "via": "private zone"
+      },
+      "why": "The database has a stable internal name, so its address can change without touching the app."
+    },
+    {
+      "id": "M4",
+      "question": "Visitor resolves the database name.",
+      "client": "visitor",
+      "query": "db.example.com",
+      "expect": {
+        "rcode": "NXDOMAIN"
+      },
+      "why": "Internal names do not leak into the public zone."
+    },
+    {
+      "id": "M5",
+      "question": "App resolves www inside the VPC.",
+      "client": "app",
+      "query": "www.example.com",
+      "expect": {
+        "rcode": "NXDOMAIN"
+      },
+      "why": "Split-horizon trap: the private zone has no www, and the resolver does not fall back to the public zone. The app cannot resolve the public name unless it is added to the private zone."
+    },
+    {
+      "id": "M6",
+      "question": "Status page failover: worst case time to switch.",
+      "client": "visitor",
+      "query": "status.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.70"
+        ],
+        "worst_case_seconds": 150
+      },
+      "why": "150 s is the arithmetic for a 30 s interval, 3 failures and 60 s TTL. Compare with the availability target."
+    }
+  ]
+}

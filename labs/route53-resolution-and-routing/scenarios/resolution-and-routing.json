@@ -1,0 +1,494 @@
+{
+  "name": "route53-resolution-and-routing (example.com and 192.0.2.0/24 are documentation values; latency table is an assumption)",
+  "vpcs": {
+    "vpc-main": {
+      "dns_support": true,
+      "dns_hostnames": true
+    },
+    "vpc-nohost": {
+      "dns_support": true,
+      "dns_hostnames": false
+    },
+    "vpc-other": {
+      "dns_support": true,
+      "dns_hostnames": true
+    }
+  },
+  "zones": {
+    "public": {
+      "name": "example.com",
+      "records": [
+        {
+          "name": "example.com",
+          "type": "ALIAS",
+          "alias_target": {
+            "name": "alb-example.eu-north-1.elb.amazonaws.com",
+            "ips": [
+              "192.0.2.100",
+              "192.0.2.101"
+            ]
+          }
+        },
+        {
+          "name": "www.example.com",
+          "type": "CNAME",
+          "value": "app.example.com",
+          "ttl": 300
+        },
+        {
+          "name": "app.example.com",
+          "type": "A",
+          "value": "192.0.2.10",
+          "routing": "weighted",
+          "set_id": "v1",
+          "weight": 90,
+          "ttl": 60
+        },
+        {
+          "name": "app.example.com",
+          "type": "A",
+          "value": "192.0.2.20",
+          "routing": "weighted",
+          "set_id": "v2",
+          "weight": 10,
+          "ttl": 60
+        },
+        {
+          "name": "api.example.com",
+          "type": "A",
+          "value": "192.0.2.30",
+          "routing": "latency",
+          "set_id": "eu",
+          "region": "eu-north-1",
+          "ttl": 60
+        },
+        {
+          "name": "api.example.com",
+          "type": "A",
+          "value": "192.0.2.40",
+          "routing": "latency",
+          "set_id": "us",
+          "region": "us-east-1",
+          "ttl": 60
+        },
+        {
+          "name": "shop.example.com",
+          "type": "A",
+          "value": "192.0.2.50",
+          "routing": "failover",
+          "set_id": "p",
+          "failover": "primary",
+          "health": "healthy",
+          "health_check": {
+            "interval": 30,
+            "threshold": 3
+          },
+          "ttl": 60
+        },
+        {
+          "name": "shop.example.com",
+          "type": "A",
+          "value": "192.0.2.51",
+          "routing": "failover",
+          "set_id": "s",
+          "failover": "secondary",
+          "ttl": 60
+        },
+        {
+          "name": "down.example.com",
+          "type": "A",
+          "value": "192.0.2.52",
+          "routing": "failover",
+          "set_id": "p",
+          "failover": "primary",
+          "health": "unhealthy",
+          "health_check": {
+            "interval": 30,
+            "threshold": 3
+          },
+          "ttl": 60
+        },
+        {
+          "name": "down.example.com",
+          "type": "A",
+          "value": "192.0.2.53",
+          "routing": "failover",
+          "set_id": "s",
+          "failover": "secondary",
+          "ttl": 60
+        },
+        {
+          "name": "slow.example.com",
+          "type": "A",
+          "value": "192.0.2.54",
+          "routing": "failover",
+          "set_id": "p",
+          "failover": "primary",
+          "health": "unhealthy",
+          "health_check": {
+            "interval": 30,
+            "threshold": 3
+          },
+          "ttl": 300
+        },
+        {
+          "name": "slow.example.com",
+          "type": "A",
+          "value": "192.0.2.55",
+          "routing": "failover",
+          "set_id": "s",
+          "failover": "secondary",
+          "ttl": 300
+        },
+        {
+          "name": "news.example.com",
+          "type": "A",
+          "value": "192.0.2.60",
+          "routing": "geolocation",
+          "set_id": "eu",
+          "geo": "EU",
+          "ttl": 60
+        },
+        {
+          "name": "news.example.com",
+          "type": "A",
+          "value": "192.0.2.61",
+          "routing": "geolocation",
+          "set_id": "def",
+          "geo": "default",
+          "ttl": 60
+        },
+        {
+          "name": "eu-only.example.com",
+          "type": "A",
+          "value": "192.0.2.62",
+          "routing": "geolocation",
+          "set_id": "eu",
+          "geo": "EU",
+          "ttl": 60
+        }
+      ]
+    },
+    "private": [
+      {
+        "name": "example.com",
+        "records": [
+          {
+            "name": "db.example.com",
+            "type": "A",
+            "value": "10.20.5.10",
+            "ttl": 60
+          },
+          {
+            "name": "app.example.com",
+            "type": "A",
+            "value": "10.20.5.20",
+            "ttl": 60
+          }
+        ],
+        "vpcs": [
+          "vpc-main",
+          "vpc-nohost"
+        ],
+        "public_fallback": false
+      }
+    ]
+  },
+  "clients": {
+    "internet-eu": {
+      "where": "internet",
+      "geo": {
+        "country": "SE",
+        "continent": "EU"
+      },
+      "latency_ms": {
+        "eu-north-1": 20,
+        "us-east-1": 110
+      }
+    },
+    "internet-us": {
+      "where": "internet",
+      "geo": {
+        "country": "US",
+        "continent": "NA"
+      },
+      "latency_ms": {
+        "eu-north-1": 110,
+        "us-east-1": 15
+      }
+    },
+    "main-vpc": {
+      "where": "vpc-main",
+      "geo": {
+        "country": "SE",
+        "continent": "EU"
+      },
+      "latency_ms": {
+        "eu-north-1": 20,
+        "us-east-1": 110
+      }
+    },
+    "nohost-vpc": {
+      "where": "vpc-nohost",
+      "geo": {
+        "country": "SE",
+        "continent": "EU"
+      },
+      "latency_ms": {
+        "eu-north-1": 20,
+        "us-east-1": 110
+      }
+    },
+    "other-vpc": {
+      "where": "vpc-other",
+      "geo": {
+        "country": "SE",
+        "continent": "EU"
+      },
+      "latency_ms": {
+        "eu-north-1": 20,
+        "us-east-1": 110
+      }
+    }
+  },
+  "experiments": [
+    {
+      "id": "D1",
+      "question": "Create a CNAME at the zone apex (example.com).",
+      "change": {
+        "name": "example.com",
+        "type": "CNAME",
+        "value": "lb.example.net"
+      },
+      "expect": {
+        "accepted": false
+      },
+      "why": "The DNS protocol does not allow a CNAME at the apex. An alias record is the AWS-specific way to point the apex at a load balancer or CloudFront."
+    },
+    {
+      "id": "D2",
+      "question": "Create a CNAME for api.example.com, which already has A records.",
+      "change": {
+        "name": "api.example.com",
+        "type": "CNAME",
+        "value": "x.example.net"
+      },
+      "expect": {
+        "accepted": false
+      },
+      "why": "A name with a CNAME can have no other record, so it also cannot be added next to existing records."
+    },
+    {
+      "id": "D3",
+      "question": "Create an alias A record for static.example.com.",
+      "change": {
+        "name": "static.example.com",
+        "type": "ALIAS",
+        "alias_target": {
+          "name": "d1.cloudfront.net",
+          "ips": [
+            "192.0.2.200"
+          ]
+        }
+      },
+      "expect": {
+        "accepted": true
+      },
+      "why": "No conflict: a new name."
+    },
+    {
+      "id": "D4",
+      "question": "Resolve the apex from the internet.",
+      "client": "internet-eu",
+      "query": "example.com",
+      "expect": {
+        "rcode": "NOERROR",
+        "answers": [
+          "192.0.2.100",
+          "192.0.2.101"
+        ]
+      },
+      "why": "The alias answers like an A record, with the addresses of the target."
+    },
+    {
+      "id": "D5",
+      "question": "www is a CNAME to app, which is weighted 90/10. Resolve www.",
+      "client": "internet-eu",
+      "query": "www.example.com",
+      "expect": {
+        "rcode": "NOERROR",
+        "shares": {
+          "192.0.2.10": 0.9,
+          "192.0.2.20": 0.1
+        }
+      },
+      "why": "The CNAME is followed, then the weighted policy shapes the answer. One query returns one address; the shares describe many queries."
+    },
+    {
+      "id": "D6",
+      "question": "Latency routing, client in Europe.",
+      "client": "internet-eu",
+      "query": "api.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.30"
+        ]
+      },
+      "why": "Lowest assumed latency wins. The latency table is a scenario assumption, not AWS data."
+    },
+    {
+      "id": "D7",
+      "question": "Latency routing, client in North America.",
+      "client": "internet-us",
+      "query": "api.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.40"
+        ]
+      },
+      "why": "Same name, different answer by client location."
+    },
+    {
+      "id": "D8",
+      "question": "Failover, primary healthy.",
+      "client": "internet-eu",
+      "query": "shop.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.50"
+        ]
+      },
+      "why": "The primary is answered while its health check passes."
+    },
+    {
+      "id": "D9",
+      "question": "Failover, primary unhealthy, TTL 60.",
+      "client": "internet-eu",
+      "query": "down.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.53"
+        ],
+        "worst_case_seconds": 150
+      },
+      "why": "30 s interval x 3 failures = 90 s to detect, plus up to 60 s of cached answers = 150 s worst case. Arithmetic, not a guarantee."
+    },
+    {
+      "id": "D10",
+      "question": "Same failover with TTL 300.",
+      "client": "internet-eu",
+      "query": "slow.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.55"
+        ],
+        "worst_case_seconds": 390
+      },
+      "why": "The TTL dominates: lowering it is the cheapest availability lever, at the cost of more queries."
+    },
+    {
+      "id": "D11",
+      "question": "Geolocation, client in Sweden.",
+      "client": "internet-eu",
+      "query": "news.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.60"
+        ]
+      },
+      "why": "The continent record matches."
+    },
+    {
+      "id": "D12",
+      "question": "Geolocation, client in the US, with a default record.",
+      "client": "internet-us",
+      "query": "news.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.61"
+        ]
+      },
+      "why": "No specific match, so the default record answers."
+    },
+    {
+      "id": "D13",
+      "question": "Geolocation, client in the US, no default record.",
+      "client": "internet-us",
+      "query": "eu-only.example.com",
+      "expect": {
+        "rcode": "NODATA"
+      },
+      "why": "Without a default, unmatched locations get no answer."
+    },
+    {
+      "id": "D14",
+      "question": "Private zone: resolve db from the associated VPC.",
+      "client": "main-vpc",
+      "query": "db.example.com",
+      "expect": {
+        "answers": [
+          "10.20.5.10"
+        ],
+        "via": "private zone"
+      },
+      "why": "Records in the private zone answer inside the associated VPC."
+    },
+    {
+      "id": "D15",
+      "question": "The same name from the internet.",
+      "client": "internet-eu",
+      "query": "db.example.com",
+      "expect": {
+        "rcode": "NXDOMAIN"
+      },
+      "why": "The private zone is invisible outside its VPCs. Keeping internal names out of the public zone is the point."
+    },
+    {
+      "id": "D16",
+      "question": "Split horizon: app exists in both zones. Resolve it inside the VPC.",
+      "client": "main-vpc",
+      "query": "app.example.com",
+      "expect": {
+        "answers": [
+          "10.20.5.20"
+        ],
+        "via": "private zone"
+      },
+      "why": "The private zone shadows the public one for the same name."
+    },
+    {
+      "id": "D17",
+      "question": "Split horizon trap: www exists only in the public zone. Resolve it inside the VPC.",
+      "client": "main-vpc",
+      "query": "www.example.com",
+      "expect": {
+        "rcode": "NXDOMAIN"
+      },
+      "why": "The VPC resolver found a matching private zone, did not find the name, and does not retry the public zone. Public names must be copied into the private zone (or fallback enabled)."
+    },
+    {
+      "id": "D18",
+      "question": "A VPC associated with the private zone but with DNS hostnames off.",
+      "client": "nohost-vpc",
+      "query": "app.example.com",
+      "expect": {
+        "answers": [
+          "192.0.2.10",
+          "192.0.2.20"
+        ],
+        "via": "public zone"
+      },
+      "why": "Private zones need both enableDnsSupport and enableDnsHostnames; otherwise the private zone is ignored. The answer silently comes from the public zone."
+    },
+    {
+      "id": "D19",
+      "question": "A VPC that is not associated with the private zone.",
+      "client": "other-vpc",
+      "query": "db.example.com",
+      "expect": {
+        "rcode": "NXDOMAIN"
+      },
+      "why": "No association, no private answer."
+    }
+  ]
+}

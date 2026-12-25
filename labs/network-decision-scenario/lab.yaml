@@ -1,0 +1,22 @@
+schema_version: 1
+id: network-decision-scenario
+title: Network design decision scenario
+status: draft
+type: scenario
+services: [vpc, route53, s3]
+topics: [architecture-decision, segmentation, nat-gateway, vpc-endpoints, dns]
+execution:
+  account_context: none
+  mutation: none
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [secure-architectures, resilient-architectures]
+  prerequisites: [vpc-cidr-subnet-design, vpc-traffic-path-evaluation, vpc-endpoint-private-access, route53-resolution-and-routing]
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null

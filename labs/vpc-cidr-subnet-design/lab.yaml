@@ -1,0 +1,22 @@
+schema_version: 1
+id: vpc-cidr-subnet-design
+title: VPC CIDR and subnet design
+status: draft
+type: lab
+services: [vpc]
+topics: [cidr, subnets, reserved-addresses, availability-zones, address-overlap]
+execution:
+  account_context: none
+  mutation: none
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [secure-architectures, resilient-architectures]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null

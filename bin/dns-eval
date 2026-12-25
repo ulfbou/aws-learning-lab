@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Offline Route 53 answer model. Never contacts AWS."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib' / 'python'))
+import dns_eval  # noqa: E402
+
+if __name__ == '__main__':
+    sys.exit(dns_eval.main())

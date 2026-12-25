@@ -1,0 +1,236 @@
+{
+  "name": "network-decision-scenario: traffic paths",
+  "network": {
+    "vpc_cidr": "10.40.0.0/16",
+    "subnets": {
+      "public-a": {
+        "cidr": "10.40.0.0/26",
+        "route_table": "rtb-public",
+        "nacl": "acl-default"
+      },
+      "app-a": {
+        "cidr": "10.40.16.0/22",
+        "route_table": "rtb-app-a",
+        "nacl": "acl-default"
+      },
+      "data-a": {
+        "cidr": "10.40.32.0/24",
+        "route_table": "rtb-data",
+        "nacl": "acl-default"
+      }
+    },
+    "route_tables": {
+      "rtb-public": [
+        {
+          "dest": "10.40.0.0/16",
+          "target": "local",
+          "source": "local"
+        },
+        {
+          "dest": "0.0.0.0/0",
+          "target": "igw-1"
+        }
+      ],
+      "rtb-app-a": [
+        {
+          "dest": "10.40.0.0/16",
+          "target": "local",
+          "source": "local"
+        },
+        {
+          "dest": "0.0.0.0/0",
+          "target": "nat-a"
+        }
+      ],
+      "rtb-data": [
+        {
+          "dest": "10.40.0.0/16",
+          "target": "local",
+          "source": "local"
+        }
+      ]
+    },
+    "nat_gateways": {
+      "nat-a": {
+        "subnet": "public-a"
+      }
+    },
+    "nacls": {
+      "acl-default": {
+        "inbound": [
+          {
+            "rule": 100,
+            "protocol": "-1",
+            "cidr": "0.0.0.0/0",
+            "action": "allow"
+          }
+        ],
+        "outbound": [
+          {
+            "rule": 100,
+            "protocol": "-1",
+            "cidr": "0.0.0.0/0",
+            "action": "allow"
+          }
+        ]
+      }
+    },
+    "security_groups": {
+      "sg-alb": {
+        "inbound": [
+          {
+            "protocol": "tcp",
+            "from": 443,
+            "to": 443,
+            "cidr": "0.0.0.0/0"
+          }
+        ],
+        "outbound": [
+          {
+            "protocol": "tcp",
+            "from": 8080,
+            "to": 8080,
+            "sg": "sg-app"
+          }
+        ]
+      },
+      "sg-app": {
+        "inbound": [
+          {
+            "protocol": "tcp",
+            "from": 8080,
+            "to": 8080,
+            "sg": "sg-alb"
+          }
+        ],
+        "outbound": [
+          {
+            "protocol": "-1",
+            "cidr": "0.0.0.0/0"
+          }
+        ]
+      },
+      "sg-data": {
+        "inbound": [
+          {
+            "protocol": "tcp",
+            "from": 5432,
+            "to": 5432,
+            "sg": "sg-app"
+          }
+        ],
+        "outbound": []
+      }
+    },
+    "instances": {
+      "alb": {
+        "subnet": "public-a",
+        "ip": "10.40.0.10",
+        "public_ip": "203.0.113.40",
+        "security_groups": [
+          "sg-alb"
+        ]
+      },
+      "app": {
+        "subnet": "app-a",
+        "ip": "10.40.16.10",
+        "security_groups": [
+          "sg-app"
+        ]
+      },
+      "db": {
+        "subnet": "data-a",
+        "ip": "10.40.32.10",
+        "security_groups": [
+          "sg-data"
+        ]
+      }
+    }
+  },
+  "experiments": [
+    {
+      "id": "T1",
+      "question": "Can a client reach the load balancer?",
+      "flow": {
+        "src": "internet:198.51.100.7",
+        "dst": "alb",
+        "protocol": "tcp",
+        "port": 443
+      },
+      "expect": "established",
+      "why": "Intended entry point."
+    },
+    {
+      "id": "T2",
+      "question": "Can a client reach the app tier directly?",
+      "flow": {
+        "src": "internet:198.51.100.7",
+        "dst": "app",
+        "protocol": "tcp",
+        "port": 8080
+      },
+      "expect": "forward-blocked",
+      "why": "No public address; the only route in is through the load balancer."
+    },
+    {
+      "id": "T3",
+      "question": "Can the load balancer reach the app?",
+      "flow": {
+        "src": "alb",
+        "dst": "app",
+        "protocol": "tcp",
+        "port": 8080
+      },
+      "expect": "established",
+      "why": "SG chain: alb to app on one port."
+    },
+    {
+      "id": "T4",
+      "question": "Can the load balancer skip the app and reach the database?",
+      "flow": {
+        "src": "alb",
+        "dst": "db",
+        "protocol": "tcp",
+        "port": 5432
+      },
+      "expect": "forward-blocked",
+      "why": "The data tier admits only the app tier's SG."
+    },
+    {
+      "id": "T5",
+      "question": "Can the app reach the database?",
+      "flow": {
+        "src": "app",
+        "dst": "db",
+        "protocol": "tcp",
+        "port": 5432
+      },
+      "expect": "established",
+      "why": "Stateful SG: no outbound rule is needed on the database."
+    },
+    {
+      "id": "T6",
+      "question": "Can the app reach a package mirror on the internet?",
+      "flow": {
+        "src": "app",
+        "dst": "internet:198.51.100.7",
+        "protocol": "tcp",
+        "port": 443
+      },
+      "expect": "established",
+      "why": "Through the NAT gateway. This path is the reason a NAT exists, and its cost and AZ dependency are the trade-off."
+    },
+    {
+      "id": "T7",
+      "question": "Can the database call the internet?",
+      "flow": {
+        "src": "db",
+        "dst": "internet:198.51.100.7",
+        "protocol": "tcp",
+        "port": 443
+      },
+      "expect": "forward-blocked",
+      "why": "Local-only route table and no outbound rule: two independent controls."
+    }
+  ]
+}

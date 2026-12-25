@@ -1,0 +1,107 @@
+{
+  "name": "network-decision-scenario: addressing",
+  "defaults": {
+    "az_required": 2,
+    "headroom": 0.3
+  },
+  "designs": [
+    {
+      "id": "N1",
+      "question": "Final design: public edge, private app, isolated data, two AZs. Any finding?",
+      "expect": [],
+      "why": "Public subnets hold only the load balancer and NAT gateways, so /26 is enough. The private tier gets the room, because compute grows and a VPC CIDR block cannot be resized.",
+      "vpc_cidrs": [
+        "10.40.0.0/16"
+      ],
+      "connected": {
+        "office": [
+          "192.168.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.40.0.0/26",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 20
+        },
+        {
+          "name": "public-b",
+          "cidr": "10.40.0.64/26",
+          "az": "eun1-az2",
+          "tier": "public",
+          "need_hosts": 20
+        },
+        {
+          "name": "app-a",
+          "cidr": "10.40.16.0/22",
+          "az": "eun1-az1",
+          "tier": "app",
+          "need_hosts": 300
+        },
+        {
+          "name": "app-b",
+          "cidr": "10.40.20.0/22",
+          "az": "eun1-az2",
+          "tier": "app",
+          "need_hosts": 300
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.40.32.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 60
+        },
+        {
+          "name": "data-b",
+          "cidr": "10.40.33.0/24",
+          "az": "eun1-az2",
+          "tier": "data",
+          "need_hosts": 60
+        }
+      ]
+    },
+    {
+      "id": "N2",
+      "question": "Cost-cutting variant: everything in one AZ, app tier on /26.",
+      "expect": [
+        "insufficient-hosts",
+        "single-az-tier"
+      ],
+      "why": "Saving a second NAT gateway and cross-AZ transfer by using one AZ removes the resilience requirement. A /26 app tier holds 59 usable addresses, which 300 hosts plus headroom exceed.",
+      "vpc_cidrs": [
+        "10.40.0.0/16"
+      ],
+      "connected": {
+        "office": [
+          "192.168.0.0/16"
+        ]
+      },
+      "subnets": [
+        {
+          "name": "public-a",
+          "cidr": "10.40.0.0/26",
+          "az": "eun1-az1",
+          "tier": "public",
+          "need_hosts": 20
+        },
+        {
+          "name": "app-a",
+          "cidr": "10.40.16.0/26",
+          "az": "eun1-az1",
+          "tier": "app",
+          "need_hosts": 300
+        },
+        {
+          "name": "data-a",
+          "cidr": "10.40.32.0/24",
+          "az": "eun1-az1",
+          "tier": "data",
+          "need_hosts": 60
+        }
+      ]
+    }
+  ]
+}

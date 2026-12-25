@@ -1,0 +1,117 @@
+{
+  "name": "network-decision-scenario: private access to AWS services (app tier with NAT, S3 gateway endpoint, Secrets Manager interface endpoint)",
+  "vpc": {
+    "region": "eu-north-1",
+    "dns_support": true,
+    "dns_hostnames": true
+  },
+  "subnets": {
+    "app-a": {
+      "route_table": "rtb-app"
+    }
+  },
+  "route_tables": {
+    "rtb-app": [
+      {
+        "dest": "10.40.0.0/16",
+        "target": "local",
+        "source": "local"
+      },
+      {
+        "dest": "0.0.0.0/0",
+        "target": "nat-a"
+      },
+      {
+        "dest": "pl:s3",
+        "target": "vpce-gw-s3"
+      }
+    ]
+  },
+  "clients": {
+    "app": {
+      "subnet": "app-a",
+      "ip": "10.40.16.10"
+    }
+  },
+  "policies": {
+    "only-app-data": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Principal": "*",
+          "Action": [
+            "s3:GetObject",
+            "s3:PutObject"
+          ],
+          "Resource": "arn:aws:s3:::app-data/*"
+        }
+      ]
+    }
+  },
+  "gateway_endpoints": {
+    "vpce-gw-s3": {
+      "service": "s3",
+      "policy": null
+    }
+  },
+  "interface_endpoints": {
+    "vpce-if-secrets": {
+      "service": "secretsmanager",
+      "subnets": [
+        "app-a"
+      ],
+      "private_dns": true,
+      "security_group": "sg-vpce"
+    }
+  },
+  "security_groups": {
+    "sg-vpce": {
+      "inbound": [
+        {
+          "port": 443,
+          "cidr": "10.40.0.0/16"
+        }
+      ]
+    },
+    "sg-vpce-closed": {
+      "inbound": [
+        {
+          "port": 443,
+          "cidr": "10.99.0.0/16"
+        }
+      ]
+    }
+  },
+  "buckets": {
+    "vault-objects": {
+      "region": "eu-north-1",
+      "require_vpce": "vpce-gw-s3"
+    }
+  },
+  "experiments": [
+    {
+      "id": "S1",
+      "question": "App reads objects from the storage bucket.",
+      "client": "app",
+      "service": "s3",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::vault-objects/o1",
+      "expect_path": "gateway-endpoint",
+      "expect_outcome": "reachable",
+      "why": "Bulk object traffic bypasses the NAT gateway, which removes per-GB NAT processing for the largest flow and keeps the bytes on the AWS network.",
+      "bucket": "vault-objects"
+    },
+    {
+      "id": "S2",
+      "question": "App fetches a secret.",
+      "client": "app",
+      "service": "secretsmanager",
+      "action": "secretsmanager:GetSecretValue",
+      "resource": "arn:aws:secretsmanager:eu-north-1:111122223333:secret:s",
+      "expect_path": "interface-endpoint",
+      "expect_outcome": "reachable",
+      "why": "Small, infrequent calls: whether an hourly-billed interface endpoint is worth it versus the NAT path is a cost decision, not a connectivity one."
+    }
+  ]
+}
