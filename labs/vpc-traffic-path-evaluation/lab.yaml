@@ -1,0 +1,22 @@
+schema_version: 1
+id: vpc-traffic-path-evaluation
+title: VPC traffic path evaluation
+status: draft
+type: lab
+services: [vpc, ec2]
+topics: [route-tables, longest-prefix-match, security-groups, network-acls, stateful-vs-stateless, internet-gateway, nat-gateway, blackhole-route]
+execution:
+  account_context: none
+  mutation: none
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [secure-architectures, resilient-architectures]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null

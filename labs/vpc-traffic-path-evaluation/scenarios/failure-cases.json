@@ -1,0 +1,196 @@
+{
+  "name": "failure-cases (each instance isolates one misconfiguration; reference addresses only)",
+  "network": {
+    "vpc_cidr": "10.1.0.0/16",
+    "subnets": {
+      "s-public": {"cidr": "10.1.1.0/24", "route_table": "rtb-public", "nacl": "acl-open"},
+      "s-stateless": {"cidr": "10.1.2.0/24", "route_table": "rtb-public", "nacl": "acl-443-only"},
+      "s-order-bad": {"cidr": "10.1.3.0/24", "route_table": "rtb-public", "nacl": "acl-order-bad"},
+      "s-order-good": {"cidr": "10.1.4.0/24", "route_table": "rtb-public", "nacl": "acl-order-good"},
+      "s-no-igw-route": {"cidr": "10.1.5.0/24", "route_table": "rtb-local-only", "nacl": "acl-open"},
+      "s-blackhole": {"cidr": "10.1.6.0/24", "route_table": "rtb-blackhole", "nacl": "acl-open"},
+      "s-nat-app-a": {"cidr": "10.1.7.0/24", "route_table": "rtb-via-nat-private", "nacl": "acl-open"},
+      "s-nat-private": {"cidr": "10.1.8.0/24", "route_table": "rtb-local-only", "nacl": "acl-open"},
+      "s-nat-app-b": {"cidr": "10.1.9.0/24", "route_table": "rtb-via-nat-strict", "nacl": "acl-open"},
+      "s-nat-strict": {"cidr": "10.1.10.0/24", "route_table": "rtb-public", "nacl": "acl-nat-strict"},
+      "s-prefix": {"cidr": "10.1.11.0/24", "route_table": "rtb-prefix", "nacl": "acl-open"},
+      "s-iso-a": {"cidr": "10.1.12.0/24", "route_table": "rtb-local-only", "nacl": "acl-deny-all"},
+      "s-iso-b": {"cidr": "10.1.13.0/24", "route_table": "rtb-local-only", "nacl": "acl-deny-all"}
+    },
+    "route_tables": {
+      "rtb-public": [
+        {"dest": "10.1.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "igw-1"}
+      ],
+      "rtb-local-only": [{"dest": "10.1.0.0/16", "target": "local", "source": "local"}],
+      "rtb-blackhole": [
+        {"dest": "10.1.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "blackhole"}
+      ],
+      "rtb-via-nat-private": [
+        {"dest": "10.1.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "nat-private"}
+      ],
+      "rtb-via-nat-strict": [
+        {"dest": "10.1.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "nat-strict"}
+      ],
+      "rtb-prefix": [
+        {"dest": "10.1.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "igw-1"},
+        {"dest": "172.16.0.0/12", "target": "vgw-1", "source": "propagated"},
+        {"dest": "172.16.5.0/24", "target": "blackhole"}
+      ]
+    },
+    "nat_gateways": {
+      "nat-private": {"subnet": "s-nat-private"},
+      "nat-strict": {"subnet": "s-nat-strict"}
+    },
+    "nacls": {
+      "acl-open": {
+        "inbound": [{"rule": 100, "protocol": "-1", "cidr": "0.0.0.0/0", "action": "allow"}],
+        "outbound": [{"rule": 100, "protocol": "-1", "cidr": "0.0.0.0/0", "action": "allow"}]
+      },
+      "acl-443-only": {
+        "inbound": [{"rule": 100, "protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0", "action": "allow"}],
+        "outbound": [{"rule": 100, "protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0", "action": "allow"}]
+      },
+      "acl-order-bad": {
+        "inbound": [
+          {"rule": 100, "protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0", "action": "allow"},
+          {"rule": 200, "protocol": "-1", "cidr": "198.51.100.0/24", "action": "deny"}
+        ],
+        "outbound": [{"rule": 100, "protocol": "tcp", "from": 1024, "to": 65535, "cidr": "0.0.0.0/0", "action": "allow"}]
+      },
+      "acl-order-good": {
+        "inbound": [
+          {"rule": 90, "protocol": "-1", "cidr": "198.51.100.0/24", "action": "deny"},
+          {"rule": 100, "protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0", "action": "allow"}
+        ],
+        "outbound": [{"rule": 100, "protocol": "tcp", "from": 1024, "to": 65535, "cidr": "0.0.0.0/0", "action": "allow"}]
+      },
+      "acl-nat-strict": {
+        "inbound": [{"rule": 100, "protocol": "tcp", "from": 443, "to": 443, "cidr": "10.1.0.0/16", "action": "allow"}],
+        "outbound": [{"rule": 100, "protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0", "action": "allow"}]
+      },
+      "acl-deny-all": {"inbound": [], "outbound": []}
+    },
+    "security_groups": {
+      "sg-https": {
+        "inbound": [{"protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0"}],
+        "outbound": [{"protocol": "-1", "cidr": "0.0.0.0/0"}]
+      },
+      "sg-client": {
+        "inbound": [{"protocol": "tcp", "from": 22, "to": 22, "cidr": "10.1.0.0/16"}],
+        "outbound": [{"protocol": "-1", "cidr": "0.0.0.0/0"}]
+      }
+    },
+    "instances": {
+      "web-control": {"subnet": "s-public", "ip": "10.1.1.10", "public_ip": "203.0.113.11", "security_groups": ["sg-https"]},
+      "web-stateless": {"subnet": "s-stateless", "ip": "10.1.2.10", "public_ip": "203.0.113.12", "security_groups": ["sg-https"]},
+      "web-order-bad": {"subnet": "s-order-bad", "ip": "10.1.3.10", "public_ip": "203.0.113.13", "security_groups": ["sg-https"]},
+      "web-order-good": {"subnet": "s-order-good", "ip": "10.1.4.10", "public_ip": "203.0.113.14", "security_groups": ["sg-https"]},
+      "web-no-igw-route": {"subnet": "s-no-igw-route", "ip": "10.1.5.10", "public_ip": "203.0.113.15", "security_groups": ["sg-https"]},
+      "app-blackhole": {"subnet": "s-blackhole", "ip": "10.1.6.10", "security_groups": ["sg-client"]},
+      "app-nat-a": {"subnet": "s-nat-app-a", "ip": "10.1.7.10", "security_groups": ["sg-client"]},
+      "app-nat-b": {"subnet": "s-nat-app-b", "ip": "10.1.9.10", "security_groups": ["sg-client"]},
+      "app-prefix": {"subnet": "s-prefix", "ip": "10.1.11.10", "public_ip": "203.0.113.16", "security_groups": ["sg-client"]},
+      "iso-a1": {"subnet": "s-iso-a", "ip": "10.1.12.10", "security_groups": ["sg-client"]},
+      "iso-a2": {"subnet": "s-iso-a", "ip": "10.1.12.11", "security_groups": ["sg-client"]},
+      "iso-b1": {"subnet": "s-iso-b", "ip": "10.1.13.10", "security_groups": ["sg-client"]}
+    }
+  },
+  "experiments": [
+    {
+      "id": "F0",
+      "question": "Control: does the plain public web instance work from the internet?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "web-control", "protocol": "tcp", "port": 443},
+      "expect": "established",
+      "why": "Reference point for F1 to F3 and F5."
+    },
+    {
+      "id": "F1",
+      "question": "NACL allows inbound 443 and outbound 443 only. Does the connection work?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "web-stateless", "protocol": "tcp", "port": 443},
+      "expect": "return-blocked",
+      "why": "NACLs are stateless. The request passes, but the reply goes to the client's ephemeral port and the outbound rule covers only 443. The SG tracked the connection and is not the problem."
+    },
+    {
+      "id": "F2a",
+      "question": "A deny for 198.51.100.0/24 sits at rule 200, after an allow at rule 100. Is the client blocked?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "web-order-bad", "protocol": "tcp", "port": 443},
+      "expect": "established",
+      "why": "NACL rules are evaluated in ascending number order and the first match wins, so the deny at 200 is never reached."
+    },
+    {
+      "id": "F2b",
+      "question": "The same deny at rule 90, before the allow. Is the client blocked?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "web-order-good", "protocol": "tcp", "port": 443},
+      "expect": "forward-blocked",
+      "why": "Rule 90 matches first."
+    },
+    {
+      "id": "F2c",
+      "question": "Does the ordered NACL still serve an unrelated client?",
+      "flow": {"src": "internet:203.0.113.99", "dst": "web-order-good", "protocol": "tcp", "port": 443},
+      "expect": "established",
+      "why": "Rule 90 does not match, rule 100 allows."
+    },
+    {
+      "id": "F3",
+      "question": "Public IPv4 on the instance but no IGW route in its subnet. Can a client connect?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "web-no-igw-route", "protocol": "tcp", "port": 443},
+      "expect": "return-blocked",
+      "why": "The request arrives, but the reply has no route to the internet. An IGW does not make a subnet public; the route table does."
+    },
+    {
+      "id": "F4",
+      "question": "The 0.0.0.0/0 route is a blackhole (for example after its NAT gateway was deleted). Does egress work?",
+      "flow": {"src": "app-blackhole", "dst": "internet:198.51.100.7", "protocol": "tcp", "port": 443},
+      "expect": "forward-blocked",
+      "why": "A blackhole route still matches and drops traffic; it does not fall through to a less specific route."
+    },
+    {
+      "id": "F5",
+      "question": "The NAT gateway sits in a subnet without an IGW route. Does egress work?",
+      "flow": {"src": "app-nat-a", "dst": "internet:198.51.100.7", "protocol": "tcp", "port": 443},
+      "expect": "forward-blocked",
+      "why": "A public NAT gateway reaches the internet through an IGW, so its own subnet needs that route."
+    },
+    {
+      "id": "F6",
+      "question": "The NAT subnet NACL allows outbound 443 but no inbound ephemeral ports from the internet. Does egress work?",
+      "flow": {"src": "app-nat-b", "dst": "internet:198.51.100.7", "protocol": "tcp", "port": 443},
+      "expect": "return-blocked",
+      "why": "The request leaves, but the reply is dropped at the NAT subnet boundary. The private subnet's own NACL is open."
+    },
+    {
+      "id": "F7a",
+      "question": "Longest prefix: 172.16.9.9 matches 172.16.0.0/12 (propagated) and 0.0.0.0/0. Which wins?",
+      "flow": {"src": "app-prefix", "dst": "internet:172.16.9.9", "protocol": "tcp", "port": 22},
+      "expect": "established",
+      "why": "The /12 is more specific, so traffic goes to the virtual private gateway (far side not modeled)."
+    },
+    {
+      "id": "F7b",
+      "question": "172.16.5.9 also matches a /24 blackhole. Which wins?",
+      "flow": {"src": "app-prefix", "dst": "internet:172.16.5.9", "protocol": "tcp", "port": 22},
+      "expect": "forward-blocked",
+      "why": "The /24 is the longest match, regardless of how the /12 was learned."
+    },
+    {
+      "id": "F8a",
+      "question": "Two instances in one subnet whose NACL denies everything. Can they talk?",
+      "flow": {"src": "iso-a1", "dst": "iso-a2", "protocol": "tcp", "port": 22},
+      "expect": "established",
+      "why": "NACLs apply where traffic crosses a subnet boundary. Only the security groups apply inside a subnet."
+    },
+    {
+      "id": "F8b",
+      "question": "The same NACL, but the peer is in another subnet. Can they talk?",
+      "flow": {"src": "iso-a1", "dst": "iso-b1", "protocol": "tcp", "port": 22},
+      "expect": "forward-blocked",
+      "why": "The traffic leaves s-iso-a and the NACL there has no allow rule."
+    }
+  ]
+}

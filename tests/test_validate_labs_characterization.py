@@ -21,7 +21,7 @@ def failures(result) -> list[str]:
 def test_real_repository_is_valid():
     result = validate(REPO_ROOT)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == 'Validated 3 lab(s): 0 error(s)\n'
+    assert result.stdout == 'Validated 5 lab(s): 0 error(s)\n'
     assert result.stderr == ''
 
 

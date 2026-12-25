@@ -19,7 +19,8 @@ def by_label(records):
 
 def test_discovers_real_labs_including_non_runnable():
     records = by_label(labs.discover(REPO_ROOT))
-    assert set(records) == {'iam-policy-evaluation', 'regional-service-availability', 'regions-and-azs-inventory'}
+    assert set(records) == {'iam-policy-evaluation', 'regional-service-availability', 'regions-and-azs-inventory',
+                           'vpc-traffic-path-evaluation', 'iam-evaluation-layers'}
     assert all(r.valid for r in records.values())
     assert not records['iam-policy-evaluation'].runnable
     assert records['regions-and-azs-inventory'].runnable
