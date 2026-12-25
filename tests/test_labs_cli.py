@@ -35,8 +35,9 @@ def catalog(repo):
 def test_list_real_repository_includes_non_runnable_lab():
     result = labs_cmd('list')
     assert result.returncode == 0, result.stderr
-    assert listed_ids(result) == ['iam-policy-evaluation', 'regional-service-availability',
-                                  'regions-and-azs-inventory']
+    assert listed_ids(result) == ['iam-evaluation-layers', 'iam-policy-evaluation',
+                                  'regional-service-availability', 'regions-and-azs-inventory',
+                                  'vpc-traffic-path-evaluation']
     iam_line = next(l for l in result.stdout.splitlines() if l.startswith('iam-policy-evaluation '))
     assert ' no ' in iam_line
 

@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Offline VPC traffic-path model (run, route). Never contacts AWS."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib' / 'python'))
+import vpc_path  # noqa: E402
+
+if __name__ == '__main__':
+    sys.exit(vpc_path.main())

@@ -1,0 +1,22 @@
+schema_version: 1
+id: iam-evaluation-layers
+title: IAM evaluation layers
+status: draft
+type: lab
+services: [iam, s3, organizations, sts]
+topics: [explicit-deny, implicit-deny, permissions-boundary, session-policy, scp, resource-based-policy, trust-boundary]
+execution:
+  account_context: none
+  mutation: none
+  cost: zero-expected
+  cleanup: none
+learning:
+  domains: [secure-architectures]
+  prerequisites: []
+dependencies:
+  runtime: []
+  produces: []
+  consumes: []
+artifacts:
+  page: null
+  publish_path: null

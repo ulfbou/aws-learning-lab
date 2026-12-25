@@ -1,0 +1,190 @@
+{
+  "name": "layers (identity, explicit deny, boundary, session policy; one account, no Organizations)",
+  "policies": {
+    "s3-read-app": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:ListBucket"
+          ],
+          "Resource": [
+            "arn:aws:s3:::app-data",
+            "arn:aws:s3:::app-data/*"
+          ]
+        }
+      ]
+    },
+    "s3-full-app": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:*",
+          "Resource": [
+            "arn:aws:s3:::app-data",
+            "arn:aws:s3:::app-data/*"
+          ]
+        }
+      ]
+    },
+    "deny-secrets": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Deny",
+          "Action": "s3:*",
+          "Resource": "arn:aws:s3:::app-data/secrets/*"
+        }
+      ]
+    },
+    "boundary-s3-read": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": [
+            "s3:Get*",
+            "s3:List*"
+          ],
+          "Resource": "*"
+        }
+      ]
+    },
+    "session-reports-only": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/reports/*"
+        }
+      ]
+    }
+  },
+  "principals": {
+    "reader": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/reader",
+      "identity": [
+        "s3-read-app"
+      ]
+    },
+    "reader-denied": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/reader-denied",
+      "identity": [
+        "s3-full-app",
+        "deny-secrets"
+      ]
+    },
+    "bounded": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/bounded",
+      "identity": [
+        "s3-full-app"
+      ],
+      "boundary": "boundary-s3-read"
+    },
+    "boundary-only": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/boundary-only",
+      "identity": [],
+      "boundary": "boundary-s3-read"
+    },
+    "ci-session": {
+      "type": "role-session",
+      "arn": "arn:aws:sts::111122223333:assumed-role/ci-role/run-42",
+      "role_arn": "arn:aws:iam::111122223333:role/ci-role",
+      "identity": [
+        "s3-full-app"
+      ],
+      "session_policy": "session-reports-only"
+    }
+  },
+  "experiments": [
+    {
+      "id": "L1",
+      "question": "Identity policy allows GetObject. Is a read allowed?",
+      "principal": "reader",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "One Allow, no Deny, no other layer."
+    },
+    {
+      "id": "L2",
+      "question": "The same user tries PutObject. What is the decision?",
+      "principal": "reader",
+      "action": "s3:PutObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "Nothing allows it. Absence of an Allow is an implicit deny, not an explicit one."
+    },
+    {
+      "id": "L3a",
+      "question": "s3:* is allowed, but a Deny covers secrets/*. Read a secret?",
+      "principal": "reader-denied",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/secrets/key.txt",
+      "expect": "explicitDeny",
+      "why": "An explicit Deny overrides any Allow, wherever the Allow comes from."
+    },
+    {
+      "id": "L3b",
+      "question": "Same user, a report outside the denied prefix?",
+      "principal": "reader-denied",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "The Deny does not match this resource."
+    },
+    {
+      "id": "L4a",
+      "question": "Identity allows s3:*, boundary allows only Get* and List*. PutObject?",
+      "principal": "bounded",
+      "action": "s3:PutObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "The effective permission is the intersection of identity policy and boundary."
+    },
+    {
+      "id": "L4b",
+      "question": "Same user, GetObject?",
+      "principal": "bounded",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "Both layers allow it."
+    },
+    {
+      "id": "L5",
+      "question": "A boundary allows s3:Get* but the user has no identity policy. GetObject?",
+      "principal": "boundary-only",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "A boundary limits; it never grants."
+    },
+    {
+      "id": "L6a",
+      "question": "A role session has s3:* from its role and a session policy for reports/* only. Read a report?",
+      "principal": "ci-session",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "Role permissions and session policy both allow."
+    },
+    {
+      "id": "L6b",
+      "question": "Same session, read outside reports/?",
+      "principal": "ci-session",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/exports/x.csv",
+      "expect": "implicitDeny",
+      "why": "The session policy narrows what the role could otherwise do."
+    }
+  ]
+}

@@ -1,0 +1,282 @@
+{
+  "name": "resource-policies (same-account grants; the principal named in the resource policy changes which layers apply)",
+  "policies": {
+    "s3-full-app": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:*",
+          "Resource": [
+            "arn:aws:s3:::app-data",
+            "arn:aws:s3:::app-data/*"
+          ]
+        }
+      ]
+    },
+    "boundary-iam-only": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "iam:*",
+          "Resource": "*"
+        }
+      ]
+    },
+    "session-reports-only": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/reports/*"
+        }
+      ]
+    },
+    "rp-alice": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:iam::111122223333:user/alice"
+          }
+        }
+      ]
+    },
+    "rp-bob": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:iam::111122223333:user/bob"
+          }
+        }
+      ]
+    },
+    "rp-role": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:iam::111122223333:role/ci-role"
+          }
+        }
+      ]
+    },
+    "rp-session": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:sts::111122223333:assumed-role/ci-role/run-42"
+          }
+        }
+      ]
+    },
+    "rp-fed-session": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:sts::111122223333:federated-user/carol"
+          }
+        }
+      ]
+    },
+    "rp-fed-user": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:iam::111122223333:user/carol"
+          }
+        }
+      ]
+    },
+    "rp-deny-alice": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Deny",
+          "Action": "s3:GetObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:iam::111122223333:user/alice"
+          }
+        }
+      ]
+    }
+  },
+  "principals": {
+    "alice": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/alice",
+      "identity": []
+    },
+    "alice-bounded": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/alice",
+      "identity": [],
+      "boundary": "boundary-iam-only"
+    },
+    "alice-admin": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/alice",
+      "identity": [
+        "s3-full-app"
+      ]
+    },
+    "ci": {
+      "type": "role-session",
+      "arn": "arn:aws:sts::111122223333:assumed-role/ci-role/run-42",
+      "role_arn": "arn:aws:iam::111122223333:role/ci-role",
+      "identity": []
+    },
+    "ci-bounded": {
+      "type": "role-session",
+      "arn": "arn:aws:sts::111122223333:assumed-role/ci-role/run-42",
+      "role_arn": "arn:aws:iam::111122223333:role/ci-role",
+      "identity": [],
+      "boundary": "boundary-iam-only"
+    },
+    "ci-narrow": {
+      "type": "role-session",
+      "arn": "arn:aws:sts::111122223333:assumed-role/ci-role/run-42",
+      "role_arn": "arn:aws:iam::111122223333:role/ci-role",
+      "identity": [
+        "s3-full-app"
+      ],
+      "session_policy": "session-reports-only"
+    },
+    "carol-fed": {
+      "type": "federated-user",
+      "arn": "arn:aws:sts::111122223333:federated-user/carol",
+      "federated_by": "arn:aws:iam::111122223333:user/carol",
+      "identity": [
+        "s3-full-app"
+      ],
+      "session_policy": "session-reports-only"
+    }
+  },
+  "experiments": [
+    {
+      "id": "R1",
+      "question": "No identity policy; the bucket policy names the IAM user. GetObject?",
+      "principal": "alice",
+      "resource_policy": "rp-alice",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "In one account, an Allow in a resource policy is enough."
+    },
+    {
+      "id": "R2",
+      "question": "The user's boundary allows only iam:*. The bucket policy names the user.",
+      "principal": "alice-bounded",
+      "resource_policy": "rp-alice",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "Documented: a grant to the IAM user ARN is not limited by an implicit deny in a boundary."
+    },
+    {
+      "id": "R3",
+      "question": "The bucket policy names bob, but alice asks.",
+      "principal": "alice",
+      "resource_policy": "rp-bob",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "The Allow names someone else and alice has no identity Allow."
+    },
+    {
+      "id": "R4",
+      "question": "Role session without identity policy; the bucket policy names the ROLE ARN.",
+      "principal": "ci",
+      "resource_policy": "rp-role",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "Documented: a grant to the role ARN needs no identity Allow."
+    },
+    {
+      "id": "R5",
+      "question": "Same, but the role has a boundary that allows only iam:*.",
+      "principal": "ci-bounded",
+      "resource_policy": "rp-role",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "Documented: a grant to the role ARN is limited by the boundary. Compare R2: user ARN and role ARN behave differently."
+    },
+    {
+      "id": "R6",
+      "question": "Role session limited to reports/ by a session policy; the bucket policy names the ROLE ARN. Read exports/?",
+      "principal": "ci-narrow",
+      "resource_policy": "rp-role",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/exports/x.csv",
+      "expect": "implicitDeny",
+      "why": "A role-ARN grant is limited by the session policy."
+    },
+    {
+      "id": "R7",
+      "question": "Same request, but the bucket policy names the SESSION ARN.",
+      "principal": "ci-narrow",
+      "resource_policy": "rp-session",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/exports/x.csv",
+      "expect": "allowed",
+      "why": "Documented: a grant to the session ARN is not limited by the session policy. Naming the session is a wider grant than naming the role."
+    },
+    {
+      "id": "R8",
+      "question": "The user has s3:* but the bucket policy explicitly denies the user.",
+      "principal": "alice-admin",
+      "resource_policy": "rp-deny-alice",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "explicitDeny",
+      "why": "A Deny in the resource policy beats an identity Allow."
+    },
+    {
+      "id": "R9a",
+      "question": "Federated user; the bucket policy names the IAM user who federated. Session policy limits to reports/.",
+      "principal": "carol-fed",
+      "resource_policy": "rp-fed-user",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/exports/x.csv",
+      "expect": "implicitDeny",
+      "why": "Documented: a grant to the IAM user who federated is limited by the session policy."
+    },
+    {
+      "id": "R9b",
+      "question": "Same, but the bucket policy names the federated-user ARN.",
+      "principal": "carol-fed",
+      "resource_policy": "rp-fed-session",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/exports/x.csv",
+      "expect": "allowed",
+      "why": "Documented: a grant to the federated-user session ARN is not limited by the session policy."
+    }
+  ]
+}

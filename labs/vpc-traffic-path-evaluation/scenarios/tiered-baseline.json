@@ -1,0 +1,98 @@
+{
+  "name": "tiered-baseline (public web tier, private app and db tiers; reference addresses only)",
+  "network": {
+    "vpc_cidr": "10.0.0.0/16",
+    "subnets": {
+      "subnet-public": {"cidr": "10.0.1.0/24", "route_table": "rtb-public", "nacl": "acl-default"},
+      "subnet-app": {"cidr": "10.0.2.0/24", "route_table": "rtb-private", "nacl": "acl-default"},
+      "subnet-db": {"cidr": "10.0.3.0/24", "route_table": "rtb-private", "nacl": "acl-default"}
+    },
+    "route_tables": {
+      "rtb-public": [
+        {"dest": "10.0.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "igw-1"}
+      ],
+      "rtb-private": [
+        {"dest": "10.0.0.0/16", "target": "local", "source": "local"},
+        {"dest": "0.0.0.0/0", "target": "nat-1"}
+      ]
+    },
+    "nat_gateways": {"nat-1": {"subnet": "subnet-public"}},
+    "nacls": {
+      "acl-default": {
+        "inbound": [{"rule": 100, "protocol": "-1", "cidr": "0.0.0.0/0", "action": "allow"}],
+        "outbound": [{"rule": 100, "protocol": "-1", "cidr": "0.0.0.0/0", "action": "allow"}]
+      }
+    },
+    "security_groups": {
+      "sg-web": {
+        "inbound": [{"protocol": "tcp", "from": 443, "to": 443, "cidr": "0.0.0.0/0"}],
+        "outbound": [{"protocol": "-1", "cidr": "0.0.0.0/0"}]
+      },
+      "sg-app": {
+        "inbound": [{"protocol": "tcp", "from": 8080, "to": 8080, "sg": "sg-web"}],
+        "outbound": [{"protocol": "-1", "cidr": "0.0.0.0/0"}]
+      },
+      "sg-db": {
+        "inbound": [{"protocol": "tcp", "from": 5432, "to": 5432, "sg": "sg-app"}],
+        "outbound": []
+      }
+    },
+    "instances": {
+      "web": {"subnet": "subnet-public", "ip": "10.0.1.10", "public_ip": "203.0.113.10", "security_groups": ["sg-web"]},
+      "app": {"subnet": "subnet-app", "ip": "10.0.2.10", "security_groups": ["sg-app"]},
+      "db": {"subnet": "subnet-db", "ip": "10.0.3.10", "security_groups": ["sg-db"]}
+    }
+  },
+  "experiments": [
+    {
+      "id": "B1",
+      "question": "Can an internet client reach the web tier on 443?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "web", "protocol": "tcp", "port": 443},
+      "expect": "established",
+      "why": "Public IPv4 + IGW route + SG rule from 0.0.0.0/0; the reply is allowed by connection tracking and routed back through the IGW."
+    },
+    {
+      "id": "B2",
+      "question": "Can the same client reach the app tier directly?",
+      "flow": {"src": "internet:198.51.100.7", "dst": "app", "protocol": "tcp", "port": 8080},
+      "expect": "forward-blocked",
+      "why": "No public IPv4 address. A permissive SG would not change this: the address is not reachable from the internet at all."
+    },
+    {
+      "id": "B3",
+      "question": "Can web call app on 8080 (SG references another SG)?",
+      "flow": {"src": "web", "dst": "app", "protocol": "tcp", "port": 8080},
+      "expect": "established",
+      "why": "sg-app admits members of sg-web, so no CIDR has to be maintained."
+    },
+    {
+      "id": "B4",
+      "question": "Can web skip the app tier and reach the database?",
+      "flow": {"src": "web", "dst": "db", "protocol": "tcp", "port": 5432},
+      "expect": "forward-blocked",
+      "why": "sg-db admits only sg-app. Routing and NACLs would have allowed it: the SG is the control that enforces the tier boundary."
+    },
+    {
+      "id": "B5",
+      "question": "Can app reach db on 5432 although sg-db has no outbound rules?",
+      "flow": {"src": "app", "dst": "db", "protocol": "tcp", "port": 5432},
+      "expect": "established",
+      "why": "Security groups are stateful: the reply needs no outbound rule."
+    },
+    {
+      "id": "B6",
+      "question": "Can db initiate a connection to the internet?",
+      "flow": {"src": "db", "dst": "internet:198.51.100.7", "protocol": "tcp", "port": 443},
+      "expect": "forward-blocked",
+      "why": "Empty outbound rule list: implicit deny. The NAT route exists but is never consulted."
+    },
+    {
+      "id": "B7",
+      "question": "Can app reach the internet through the NAT gateway?",
+      "flow": {"src": "app", "dst": "internet:198.51.100.7", "protocol": "tcp", "port": 443},
+      "expect": "established",
+      "why": "Route 0.0.0.0/0 -> NAT; the NAT subnet routes 0.0.0.0/0 -> IGW. Nothing can start a connection from the internet to app."
+    }
+  ]
+}

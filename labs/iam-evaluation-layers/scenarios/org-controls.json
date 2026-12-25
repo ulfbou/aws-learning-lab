@@ -1,0 +1,156 @@
+{
+  "name": "org-controls (SCP hierarchy: Root allows everything, the account's OU allows only s3 reads, and denies deletes)",
+  "scp_levels": [
+    [
+      "scp-full-access"
+    ],
+    [
+      "scp-s3-read",
+      "scp-no-delete"
+    ]
+  ],
+  "policies": {
+    "s3-full-app": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:*",
+          "Resource": [
+            "arn:aws:s3:::app-data",
+            "arn:aws:s3:::app-data/*"
+          ]
+        }
+      ]
+    },
+    "s3-read-app": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:ListBucket"
+          ],
+          "Resource": [
+            "arn:aws:s3:::app-data",
+            "arn:aws:s3:::app-data/*"
+          ]
+        }
+      ]
+    },
+    "scp-full-access": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "*",
+          "Resource": "*"
+        }
+      ]
+    },
+    "scp-s3-read": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": [
+            "s3:Get*",
+            "s3:List*"
+          ],
+          "Resource": "*"
+        }
+      ]
+    },
+    "scp-no-delete": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Deny",
+          "Action": "s3:Delete*",
+          "Resource": "*"
+        }
+      ]
+    },
+    "bucket-allows-writer": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:PutObject",
+          "Resource": "arn:aws:s3:::app-data/*",
+          "Principal": {
+            "AWS": "arn:aws:iam::111122223333:user/writer"
+          }
+        }
+      ]
+    }
+  },
+  "principals": {
+    "admin": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/admin",
+      "identity": [
+        "s3-full-app"
+      ]
+    },
+    "no-grants": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/no-grants",
+      "identity": []
+    },
+    "writer": {
+      "type": "user",
+      "arn": "arn:aws:iam::111122223333:user/writer",
+      "identity": []
+    }
+  },
+  "experiments": [
+    {
+      "id": "O1",
+      "question": "The user has s3:*, and the SCP allows reads. GetObject?",
+      "principal": "admin",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "allowed",
+      "why": "Identity policy and every SCP level allow."
+    },
+    {
+      "id": "O2",
+      "question": "Same user, PutObject. The SCP level has no Allow for writes.",
+      "principal": "admin",
+      "action": "s3:PutObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "An SCP is a ceiling. The identity policy cannot raise it."
+    },
+    {
+      "id": "O3",
+      "question": "Same user, DeleteObject. The SCP has a Deny and no Allow for deletes.",
+      "principal": "admin",
+      "action": "s3:DeleteObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "explicitDeny",
+      "why": "Explicit denies are checked first, so the decision is explicit even though the missing Allow would also have blocked it."
+    },
+    {
+      "id": "O4",
+      "question": "The SCP allows reads, but the user has no identity policy. GetObject?",
+      "principal": "no-grants",
+      "action": "s3:GetObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "expect": "implicitDeny",
+      "why": "An SCP never grants permissions."
+    },
+    {
+      "id": "O5",
+      "question": "A bucket policy names the user and allows PutObject, but the SCP does not. PutObject?",
+      "principal": "writer",
+      "action": "s3:PutObject",
+      "resource": "arn:aws:s3:::app-data/reports/q1.csv",
+      "resource_policy": "bucket-allows-writer",
+      "expect": "implicitDeny",
+      "why": "A direct resource-policy grant can bypass identity policies and boundaries, but not the account's SCP ceiling."
+    }
+  ]
+}
