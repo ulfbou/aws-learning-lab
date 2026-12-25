@@ -1,7 +1,7 @@
 # AWS Learning Lab conventions (v1)
 
 ## Purpose and ownership
-An investigation is the canonical unit: `labs/<stable-slug>/`. It may cross AWS services. Lab definitions are versioned in Git; executions are distinct events; findings are promoted to the lab's README; presentations explain findings without duplicating operating instructions. Learning order is metadata, not a directory hierarchy.
+An investigation is the canonical unit: `labs/<stable-slug>/`. Grouping directories are permitted (`labs/<group>/<stable-slug>/`); the lab directory name equals its `id`, ids are unique across all of `labs/`, and references use ids, never paths. It may cross AWS services. Lab definitions are versioned in Git; executions are distinct events; findings are promoted to the lab's README; presentations explain findings without duplicating operating instructions. Learning order is metadata, not a directory hierarchy.
 
 ## Required lab files
 Each lab has `README.md` and `lab.yaml` conforming to `schemas/lab.schema.json`. `README.md` is the **only canonical operational document**: question, objectives, prerequisites, account context, cost, mutation, run, verify, cleanup and findings. Exercises and interactive pages link to it for operational instructions. Add subdirectories only when used.
@@ -30,4 +30,4 @@ Reference evidence committed to Git must be sanitized and clearly distinguished 
 Only create `stages/` when stages depend on retained state. Each stage's canonical operational section must specify setup, verification, cleanup, idempotency, partial-failure resume, state location outside Git, and ownership checks before deletion. Cleanup order follows runtime/resource dependencies, not learning order.
 
 ## Validation and evolution
-Run `bin/validate-labs` from the repository root. The v1 validator enforces structural metadata, local dependency references, basic file presence and required README sections. It does not contact AWS or execute labs. Add schema fields only when they have an identified consumer. Defer indexes, publishers and shared abstractions until repeated use warrants them.
+Run `bin/validate-labs` from the repository root. The v1 validator enforces structural metadata, unique ids, local dependency references, basic file presence and required README sections. It does not contact AWS or execute labs. `bin/validate-labs` and `bin/labs` share one metadata interpretation (`lib/python/labs.py`); a definition that fails it is never offered by discovery. `bin/run-labs` still uses its own parser until a separately accepted migration. Add schema fields only when they have an identified consumer. Defer indexes, publishers and shared abstractions until repeated use warrants them.
