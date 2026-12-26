@@ -39,20 +39,16 @@ POLICY_NAME = re.compile(r'^[A-Za-z0-9+=,.@_-]{1,128}$')
 ARN = re.compile(r'^arn:[a-z0-9-]+:[a-z0-9-]*:[^:\s]*:[^\s]+$')
 REGION = re.compile(r'^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$')
 PROFILE = re.compile(r'^(?!-)[A-Za-z0-9_.@-]{1,64}$')
+IAM_COST_SOURCE = 'https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction.html'
+SIMULATOR_SOURCE = 'https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html'
 OPERATION_COST_ASSURANCE = {
-    'sts.get_caller_identity': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'No incremental AWS charge for STS identity retrieval.'},
-    'ec2.describe_vpcs': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
-    'ec2.describe_subnets': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
-    'ec2.describe_route_tables': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
-    'ec2.describe_security_groups': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
-    'ec2.describe_network_acls': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
-    'ec2.describe_vpc_endpoints': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
-    'iam.get_role': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
-    'iam.list_attached_role_policies': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
-    'iam.get_policy_version': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
-    'iam.get_role_policy': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
-    'iam.simulate_principal': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Policy simulator request only; no resource or mutation charge and simulator limits apply.'},
-    'iam.simulate_custom': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Policy simulator request only; no resource or mutation charge and simulator limits apply.'},
+    'sts.get_caller_identity': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM and AWS STS features as offered at no additional charge. This covers the STS identity request only, not services accessed using its credentials.'},
+    'iam.get_role': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
+    'iam.list_attached_role_policies': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
+    'iam.get_policy_version': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
+    'iam.get_role_policy': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
+    'iam.simulate_principal': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE + '; ' + SIMULATOR_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge and states policy simulation does not send a request to another AWS service; simulator limits apply.'},
+    'iam.simulate_custom': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE + '; ' + SIMULATOR_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge and states policy simulation does not send a request to another AWS service; simulator limits apply.'},
 }
 DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
 
@@ -97,7 +93,7 @@ def operation_cost_assurance(operation: str) -> dict[str, str]:
     if operation not in OPERATION_COST_ASSURANCE:
         raise AwsAdapterError(f'cost assurance is not established for operation: {operation}')
     assurance = OPERATION_COST_ASSURANCE[operation]
-    if assurance.get('status') != 'documented_spec':
+    if assurance.get('status') != 'documented_zero_incremental_cost':
         raise AwsAdapterError(f'cost assurance is insufficient for operation: {operation}')
     return assurance
 
@@ -358,8 +354,6 @@ def bounded_subprocess_executor(max_output_bytes: int,
             raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
-    setattr(execute, '_bounded_output_limit', max_output_bytes)
-    setattr(execute, '_bounded_shell_false', True)
     return execute
 
 
@@ -488,12 +482,9 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
     if not isinstance(expected_account_id, str) or not re.fullmatch(r'[0-9]{12}', expected_account_id):
         raise AwsAdapterError('expected_account_id is required and must be a 12-digit AWS account ID')
     validate_target_parameters(operation, parameters)
-    if executor is None:
-        executor = bounded_subprocess_executor(max_output_bytes, cancel_event)
-    if getattr(executor, '_bounded_shell_false', False) is not True:
-        raise AwsAdapterError('executor must be the bounded shell=False AWS executor')
-    if getattr(executor, '_bounded_output_limit', None) != max_output_bytes:
-        raise AwsAdapterError('executor output limit does not match the requested limit')
+    if executor is not None:
+        raise AwsAdapterError('caller-supplied executors are prohibited; live execution uses the internally controlled bounded executor')
+    executor = bounded_subprocess_executor(max_output_bytes, cancel_event)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 300:
         raise AwsAdapterError('timeout must be an integer from 1 to 300 seconds')
     if operation not in ALLOWED_OPERATIONS:
@@ -514,7 +505,7 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
     preflight = _run_command(preflight_argv, executor, timeout, max_output_bytes)
     preflight.operation = 'sts.get_caller_identity'
     preflight.region = region
-    if completion_callback and not preflight.timeout:
+    if completion_callback:
         completion_callback(preflight)
 
     if preflight.exit_code != 0:
@@ -551,8 +542,7 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
                                       f'Failure class: {classify_aws_error(operation_evidence.stderr, operation_evidence.exit_code, operation_evidence.error_class)}.']
     preflight.provenance = 'aws_observed'
     if completion_callback:
-        if operation_evidence is not None and not operation_evidence.timeout:
-            completion_callback(operation_evidence)
+        completion_callback(operation_evidence)
     return AdapterResult(preflight=preflight, operation=operation_evidence, allowed_live=True)
 
 
@@ -603,7 +593,7 @@ def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | No
     preflight.operation = 'sts.get_caller_identity'
     preflight.region = region
     preflight.provenance = 'aws_simulated'
-    if completion_callback and not preflight.timeout:
+    if completion_callback:
         completion_callback(preflight)
     if preflight.exit_code != 0:
         preflight.limitations = ['Mocked STS preflight failed; target operation was not invoked.',
@@ -631,8 +621,7 @@ def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | No
     operation_evidence.raw_stdout = None
     operation_evidence.provenance = 'aws_simulated'
     if completion_callback:
-        if not operation_evidence.timeout:
-            completion_callback(operation_evidence)
+        completion_callback(operation_evidence)
     operation_evidence.limitations = ['Mocked AWS response only; not a live AWS observation.',
                                       'An AWS error proves only that the attempted API call returned that error.',
                                       'No architectural or authorization conclusion is proved.',

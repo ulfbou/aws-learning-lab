@@ -81,26 +81,73 @@ def test_interior_corruption_is_quarantined_separately(tmp_path):
     assert not (directory / 'events.truncated.jsonl').exists()
 
 
-def test_aws_request_completion_and_uncertain_timeout_event_order(tmp_path, monkeypatch):
+def test_timeout_persists_uncertain_aws_outcome_and_blocks_retry(tmp_path, monkeypatch):
     monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
     session, directory = learn_session.create_session(
         REPO_ROOT, 'iam-boundary', learn_cli.fixture_scenario_path(REPO_ROOT),
         'lab-profile', 'eu-north-1', True)
-    requests = []
-    completions = []
-    evidence = aws_adapters.CommandEvidence(
-        operation='iam.get_role', argv=['aws', 'iam', 'get-role'],
-        stdout='', stderr='timed out', exit_code=None, timeout=True,
-        error_class='timeout', started_at='2026-01-01T00:00:00Z', ended_at='2026-01-01T00:00:01Z',
-        stdout_sha256='unused', stderr_sha256='unused', provenance='aws_simulated')
-    requests.append(learn_session.record_aws_operation_request(directory, session, 'aws_evidence', 'iam.get_role', evidence.argv))
-    completed = learn_session.record_aws_operation_completion(directory, session, 'aws_evidence', evidence)
-    completions.append(completed)
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    argv = ['aws', 'iam', 'get-role']
+    result = aws_adapters.execute_mocked(
+        'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+        executor=({'stdout': identity}, {'error': 'timeout', 'stderr': 'timed out'}),
+        expected_account_id='111122223333',
+        request_callback=learn_session.aws_request_callback(directory, session, 'aws_evidence'),
+        completion_callback=learn_session.aws_completion_callback(directory, session, 'aws_evidence'))
+    assert result.operation is not None and result.operation.timeout
     _, events = learn_session.load_session(directory)
-    assert requests[0]['type'] == 'operation_requested'
-    assert completions == [None]
-    assert not any(e['type'] == 'operation_completed' for e in events)
-    assert any(e['payload'].get('uncertain_outcome') is True for e in events)
+    assert [event['type'] for event in events[-2:]] == ['operation_uncertain', 'session_paused']
+    assert not any(event['type'] == 'operation_completed'
+                   and event['payload'].get('operation') == 'iam.get_role' for event in events)
+    assert learn_session.mark_unresolved_aws_operations(directory, session) == [
+        {'step': 'aws_evidence', 'operation': 'iam.get_role'}]
+    callback = learn_session.aws_request_callback(directory, session, 'aws_evidence')
+    with pytest.raises(learn_session.SessionError, match='uncertain outcome'):
+        callback('iam.get_role', argv)
+
+
+def test_mocked_aws_callbacks_persist_ordered_session_events(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    session, directory = learn_session.create_session(
+        REPO_ROOT, 'iam-boundary', learn_cli.fixture_scenario_path(REPO_ROOT),
+        'lab-profile', 'eu-north-1', True)
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    result = aws_adapters.execute_mocked(
+        'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+        executor=({'stdout': identity}, {'stdout': '{}'}), expected_account_id='111122223333',
+        request_callback=learn_session.aws_request_callback(directory, session, 'aws_evidence'),
+        completion_callback=learn_session.aws_completion_callback(directory, session, 'aws_evidence'))
+    assert result.operation is not None
+    _, events = learn_session.load_session(directory)
+    aws_events = [event for event in events if event['type'] in ('operation_requested', 'operation_completed')]
+    assert [(event['type'], event['payload']['operation']) for event in aws_events] == [
+        ('operation_requested', 'sts.get_caller_identity'),
+        ('operation_completed', 'sts.get_caller_identity'),
+        ('operation_requested', 'iam.get_role'),
+        ('operation_completed', 'iam.get_role')]
+
+
+def test_interactive_resume_marks_interrupted_aws_request_uncertain_before_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, False)
+    operation_step = 'evidence_identity'
+    operation = scenario['steps'][operation_step]['operation']
+    learn_session.append_event(directory, session, 'step_advanced', 'observe_brief',
+                               {'from': 'observe_brief', 'to': operation_step}, 'derived')
+    learn_session.record_aws_operation_request(directory, session, operation_step, operation,
+                                               ['aws', 'iam', 'get-role'])
+    def forbidden(*args, **kwargs):
+        raise AssertionError('uncertain AWS operation must not be retried')
+    monkeypatch.setattr(learn_cli.learn_adapters, 'run_adapter', forbidden)
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 2
+    _, events = learn_session.load_session(directory)
+    assert any(event['type'] == 'operation_uncertain'
+               and event['payload'].get('operation') == operation for event in events)
+    assert not any(event['type'] == 'operation_completed' for event in events)
 
 
 def test_report_reconstructs_prediction_revision_evidence_and_transfer(tmp_path):
@@ -221,12 +268,12 @@ def test_invalid_parameter_sets_fail_before_preflight(operation, parameters):
     assert called == []
 
 
-def test_live_seam_rejects_arbitrary_executors():
+def test_live_execution_rejects_caller_supplied_executor():
     calls = []
     def executor(argv, **kwargs):
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, '{}', '')
-    with pytest.raises(aws_adapters.AwsAdapterError, match='bounded shell=False'):
+    with pytest.raises(aws_adapters.AwsAdapterError, match='caller-supplied executors are prohibited'):
         aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
                              executor=executor, allow_live=True,
                              expected_account_id='111122223333', timeout=17,

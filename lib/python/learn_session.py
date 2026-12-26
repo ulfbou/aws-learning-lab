@@ -7,7 +7,7 @@ import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 class SessionError(Exception):
@@ -199,8 +199,8 @@ def load_session(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]
         if event.get('type') == 'step_advanced' and isinstance(payload.get('to'), str):
             session['current_step'] = payload['to']
             session['status'] = 'in_progress'
-        elif event.get('type') == 'session_paused':
-            if payload.get('reset') and isinstance(payload.get('to'), str):
+        elif event.get('type') in ('session_paused', 'operation_uncertain'):
+            if event.get('type') == 'session_paused' and payload.get('reset') and isinstance(payload.get('to'), str):
                 session['current_step'] = payload['to']
                 session['status'] = 'in_progress'
             else:
@@ -282,6 +282,86 @@ def record_aws_operation_request(directory: Path, session: dict[str, Any], step:
                         'aws_simulated' if session.get('offline') else 'aws_observed')
 
 
+def _record_uncertain_operation(directory: Path, session: dict[str, Any], step: str,
+                                operation: str, provenance: str, reason: str) -> dict[str, Any]:
+    events = replay_events(directory)
+    key = (step, operation)
+    already_uncertain = any(
+        (event.get('type') == 'operation_uncertain'
+         or event.get('type') == 'session_paused'
+         and event.get('payload', {}).get('reason') == 'uncertain_external_operation')
+        and (event.get('step'), event.get('payload', {}).get('operation')) == key
+        for event in events)
+    if not already_uncertain:
+        append_event(directory, session, 'operation_uncertain', step,
+                     {'operation': operation, 'reason': reason, 'uncertain_outcome': True}, provenance)
+        append_event(directory, session, 'session_paused', step,
+                     {'reason': 'uncertain_external_operation', 'operation': operation,
+                      'uncertain_outcome': True}, provenance)
+    return {'step': step, 'operation': operation}
+
+
+def mark_unresolved_aws_operations(directory: Path, session: dict[str, Any]) -> list[dict[str, Any]]:
+    events = replay_events(directory)
+    requested = {}
+    completed = set()
+    uncertain = set()
+    for event in events:
+        payload = event.get('payload', {})
+        event_type = event.get('type')
+        provenance = event.get('provenance')
+        is_aws_event = provenance in ('aws_observed', 'aws_simulated')
+        is_uncertain_pause = (event_type == 'session_paused'
+                              and payload.get('reason') == 'uncertain_external_operation')
+        if is_aws_event and (event_type in ('operation_requested', 'operation_completed', 'operation_uncertain')
+                             or is_uncertain_pause):
+            step = event.get('step')
+            operation = payload.get('operation')
+            if not isinstance(step, str) or not isinstance(operation, str):
+                raise SessionError('invalid AWS operation event; step and operation must be strings')
+            key = (step, operation)
+            if event_type == 'operation_requested':
+                requested.setdefault(key, event)
+            elif event_type == 'operation_completed':
+                completed.add(key)
+            else:
+                uncertain.add(key)
+    for key, request in requested.items():
+        if key not in completed and key not in uncertain:
+            _record_uncertain_operation(directory, session, key[0], key[1],
+                                        request.get('provenance', 'aws_observed'),
+                                        'interrupted_after_request')
+            uncertain.add(key)
+    return [{'step': step, 'operation': operation}
+            for step, operation in sorted(uncertain) if operation is not None]
+
+
+def aws_request_callback(directory: Path, session: dict[str, Any], step: str) -> Callable[..., Any]:
+    def record_request(operation: str, argv: list[str]) -> None:
+        events = replay_events(directory)
+        key = (step, operation)
+        previous = next((event for event in events
+                         if event.get('type') == 'operation_requested'
+                         and (event.get('step'), event.get('payload', {}).get('operation')) == key), None)
+        if previous is not None:
+            states = mark_unresolved_aws_operations(directory, session)
+            if any(item['step'] == step and item['operation'] == operation for item in states):
+                raise SessionError(f'not repeating AWS operation with an uncertain outcome: {operation}')
+            if any(event.get('type') == 'operation_completed'
+                   and (event.get('step'), event.get('payload', {}).get('operation')) == key
+                   for event in events):
+                raise SessionError(f'not repeating completed AWS operation: {operation}')
+            raise SessionError(f'not repeating AWS operation with a pending request: {operation}')
+        record_aws_operation_request(directory, session, step, operation, argv)
+    return record_request
+
+
+def aws_completion_callback(directory: Path, session: dict[str, Any], step: str) -> Callable[..., Any]:
+    def record_completion(evidence: Any) -> None:
+        record_aws_operation_completion(directory, session, step, evidence)
+    return record_completion
+
+
 def record_aws_operation_completion(directory: Path, session: dict[str, Any], step: str,
                                     evidence: Any) -> dict[str, Any] | None:
     events = replay_events(directory)
@@ -291,10 +371,9 @@ def record_aws_operation_completion(directory: Path, session: dict[str, Any], st
         if event.get('type') == 'operation_completed' and (event.get('step'), payload.get('operation')) == key:
             return event
     if evidence.timeout:
-        append_event(directory, session, 'session_paused', step,
-                     {'reason': 'uncertain_external_operation', 'operation': evidence.operation,
-                      'uncertain_outcome': True},
-                     'aws_simulated' if session.get('offline') else 'aws_observed')
+        provenance = 'aws_simulated' if session.get('offline') else 'aws_observed'
+        _record_uncertain_operation(directory, session, step, evidence.operation, provenance,
+                                    'timeout_or_cancellation')
         return None
     event_id = str(uuid.uuid4())
     refs = save_adapter_evidence(directory, event_id, evidence)
@@ -381,7 +460,7 @@ def report_markdown(session: dict[str, Any], events: list[dict[str, Any]], scena
             lines.append(f'  - `{json.dumps(event["payload"], sort_keys=True)}`')
     lines += ['', '## Evidence and revision record', '']
     for event in events:
-        if event['type'] in ('operation_requested', 'operation_completed', 'evidence_viewed', 'reflection_recorded'):
+        if event['type'] in ('operation_requested', 'operation_completed', 'operation_uncertain', 'evidence_viewed', 'reflection_recorded'):
             lines.append(f'- **{event["type"]}** ({event["step"]}) at `{event["timestamp"]}` — `{event["provenance"]}`')
             lines.append(f'  - `{json.dumps(event["payload"], sort_keys=True)}`')
             if event.get('evidence_refs'):

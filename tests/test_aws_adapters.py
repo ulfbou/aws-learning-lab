@@ -1,6 +1,7 @@
 """Mocked AWS CLI adapter behavior. No live AWS calls."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -311,20 +312,61 @@ def test_operation_persistence_does_not_include_raw_sensitive_output(tmp_path):
     assert '111122223333' not in stderr
 
 
-def test_arbitrary_executor_is_rejected_in_live_execution():
+def test_allowlisted_iam_read_uses_internal_bounded_shell_false_executor(monkeypatch):
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    invocations = []
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, stdout):
+            self.stdout = io.BytesIO(stdout.encode())
+            self.stderr = io.BytesIO()
+
+        def poll(self):
+            return self.returncode
+
+    def popen(argv, **kwargs):
+        invocations.append((argv, kwargs))
+        output = identity if argv[1:3] == ['sts', 'get-caller-identity'] else '{}'
+        return Process(output)
+
+    monkeypatch.setattr(aws_adapters.subprocess, 'Popen', popen)
+    result = aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile',
+                                  'eu-north-1', allow_live=True,
+                                  expected_account_id='111122223333', cost_authorized=True)
+    assert result.operation is not None and result.operation.exit_code == 0
+    assert [call[0][1:3] for call in invocations] == [
+        ['sts', 'get-caller-identity'], ['iam', 'get-role']]
+    assert all(call[1]['shell'] is False for call in invocations)
+
+
+def test_forged_executor_attributes_cannot_bypass_internal_executor_control():
+    calls = []
+
     def injected(argv, **kwargs):
-        raise AssertionError('arbitrary executor must not run')
-    with pytest.raises(aws_adapters.AwsAdapterError, match='bounded shell=False'):
+        calls.append(argv)
+        raise AssertionError('forged executor must not run')
+
+    injected._bounded_shell_false = True
+    injected._bounded_output_limit = aws_adapters.DEFAULT_MAX_OUTPUT_BYTES
+    with pytest.raises(aws_adapters.AwsAdapterError, match='caller-supplied executors are prohibited'):
         aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
                              executor=injected, allow_live=True,
                              expected_account_id='111122223333', cost_authorized=True)
+    assert calls == []
 
 
-def test_allowlist_and_cost_assurance_are_independent(monkeypatch):
+def test_documented_cost_assurance_fails_closed_for_unverified_operations(monkeypatch):
     assert 'iam.get_role' in aws_adapters.ALLOWED_OPERATIONS
     assurance = aws_adapters.operation_cost_assurance('iam.get_role')
-    assert assurance['status'] == 'documented_spec'
-    assert '.dx/implementation-specification.md' in assurance['source']
+    assert assurance['status'] == 'documented_zero_incremental_cost'
+    assert assurance['source'] == 'https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction.html'
+    assert 'additional charge' in assurance['assurance']
+    assert aws_adapters.operation_cost_assurance('sts.get_caller_identity')['status'] == 'documented_zero_incremental_cost'
+    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
+        aws_adapters.operation_cost_assurance('ec2.describe_vpcs')
     monkeypatch.delitem(aws_adapters.OPERATION_COST_ASSURANCE, 'iam.get_role')
     with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
         aws_adapters.operation_cost_assurance('iam.get_role')

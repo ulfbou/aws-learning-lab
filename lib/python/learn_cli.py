@@ -206,6 +206,11 @@ def _prompt_control(prompt: str) -> str:
 
 def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> int:
     session, events = learn_session.load_session(directory)
+    uncertain = learn_session.mark_unresolved_aws_operations(directory, session)
+    if uncertain:
+        operations = ', '.join(f"{item['step']}:{item['operation']}" for item in uncertain)
+        print(f'ERROR: AWS operation outcome is uncertain; reconcile before retrying: {operations}', file=sys.stderr)
+        return 2
     steps = scenario['steps']
     current = session['current_step']
     if session['status'] == 'completed':
