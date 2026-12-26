@@ -105,7 +105,8 @@ def validate_scenario(data: Any) -> None:
             _validate_options(step_id, step)
         if kind in ('operation', 'evidence'):
             operation = step.get('operation')
-            if operation not in ('iam_evaluate', 'identity_match', 'boundary_match', 'iam_perturbation'):
+            if operation not in ('iam_evaluate', 'identity_match', 'boundary_match', 'iam_perturbation',
+                                 'iam_perturbation_resource'):
                 raise ScenarioError(f'step {step_id!r} has unregistered operation {operation!r}')
             if kind == 'evidence' and operation not in ('identity_match', 'boundary_match'):
                 raise ScenarioError(f'evidence step {step_id!r} has unsupported evidence operation')
@@ -202,3 +203,18 @@ def _validate_graph(steps: dict[str, Any]) -> None:
         for target in targets:
             visit(target, active)
     visit('observe_brief', set())
+
+    checked = set()
+    def check_prediction(step_id: str, predicted: bool) -> None:
+        if (step_id, predicted) in checked:
+            return
+        checked.add((step_id, predicted))
+        step = steps[step_id]
+        if step['kind'] in ('operation', 'evidence') and not predicted:
+            raise ScenarioError(f'step {step_id!r} can reveal evidence before a prediction')
+        predicted = predicted or step['kind'] == 'prediction'
+        targets = ([step['next']] if isinstance(step.get('next'), str) else [])
+        targets.extend(option['next'] for option in step.get('options', []))
+        for target in targets:
+            check_prediction(target, predicted)
+    check_prediction('observe_brief', False)

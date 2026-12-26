@@ -42,47 +42,28 @@ def test_typed_parameters_reject_shell_and_unsafe_values():
 
 
 def test_mocked_success_preflight_then_operation_shell_false():
-    calls = []
-
-    def executor(argv, **kwargs):
-        calls.append((argv, kwargs))
-        if 'get-caller-identity' in argv:
-            return MockCompleted(json.dumps({'UserId': 'AIDAEXAMPLE', 'Account': '111122223333',
-                                             'Arn': 'arn:aws:iam::111122223333:user/lab'}))
-        return MockCompleted(json.dumps({'Role': {'RoleName': 'deploy'}}))
-
+    identity = json.dumps({'UserId': 'AIDAEXAMPLE', 'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab'})
     result = aws_adapters.execute_mocked(
         'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
-        executor=executor, expected_account_id='111122223333', timeout=17)
-
-    assert len(calls) == 2
-    assert all(call[1]['shell'] is False for call in calls)
-    assert all(call[1]['timeout'] == 17 for call in calls)
-    assert calls[0][0] == ['aws', 'sts', 'get-caller-identity', '--profile', 'lab-profile',
-                           '--region', 'eu-north-1', '--output', 'json']
-    assert calls[1][0][0:4] == ['aws', 'iam', 'get-role', '--role-name']
+        executor=({'stdout': identity}, {'stdout': '{"Role": {"RoleName": "deploy"}}'}),
+        expected_account_id='111122223333', timeout=17)
     assert result.preflight.exit_code == 0
     assert result.operation is not None and result.operation.exit_code == 0
     assert result.preflight.provenance == 'aws_simulated'
     assert result.operation.provenance == 'aws_simulated'
     assert result.preflight.account_fingerprint is not None
+    assert result.preflight.raw_stdout is None
+    assert result.operation.raw_stdout is None
 
 
 def test_mocked_access_denied_preserves_stderr_and_blocks_target():
-    calls = []
-
-    def executor(argv, **kwargs):
-        calls.append(argv)
-        if 'get-caller-identity' in argv:
-            return MockCompleted(json.dumps({'UserId': 'AIDAEXAMPLE',
-                                             'Account': '111122223333',
-                                             'Arn': 'arn:aws:iam::111122223333:user/lab'}), '', 0)
-        return MockCompleted('', 'An error occurred (AccessDenied)', 254)
-
+    identity = json.dumps({'UserId': 'AIDAEXAMPLE', 'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab'})
     result = aws_adapters.execute_mocked(
-        'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1', executor=executor,
+        'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1',
+        executor=({'stdout': identity}, {'stderr': 'An error occurred (AccessDenied)', 'returncode': 254}),
         expected_account_id='111122223333')
-    assert len(calls) == 2
     assert result.operation is not None
     assert result.operation.exit_code == 254
     assert 'AccessDenied' in result.operation.stderr
@@ -90,38 +71,29 @@ def test_mocked_access_denied_preserves_stderr_and_blocks_target():
 
 
 def test_preflight_failure_has_no_target_call_and_no_fallback_identity():
-    calls = []
-
-    def executor(argv, **kwargs):
-        calls.append(argv)
-        return MockCompleted('', 'ExpiredToken: session is expired', 255)
-
     result = aws_adapters.execute_mocked(
-        'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1', executor=executor,
+        'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+        executor=({'stderr': 'ExpiredToken: session is expired', 'returncode': 255},),
         expected_account_id='111122223333')
-    assert len(calls) == 1
-    assert calls[0][2] == 'get-caller-identity'
     assert result.operation is None
     assert result.preflight.account_fingerprint is None
+    assert result.preflight.provenance == 'aws_simulated'
 
 
 def test_timeout_and_oserror_create_separate_streams_and_error_class(tmp_path):
-    def timed_out(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, kwargs['timeout'], output=b'partial output', stderr=b'timed out')
-
     timeout_result = aws_adapters.execute_mocked(
-        'sts.get_caller_identity', {}, None, None, executor=timed_out,
+        'sts.get_caller_identity', {}, None, None,
+        executor=({'error': 'timeout', 'stdout': 'partial output', 'stderr': 'timed out'},),
         expected_account_id='111122223333')
     assert timeout_result.preflight.timeout is True
     assert timeout_result.preflight.error_class == 'timeout'
     assert timeout_result.preflight.stdout == 'partial output'
     assert timeout_result.preflight.stderr == 'timed out'
-
-    def unavailable(argv, **kwargs):
-        raise FileNotFoundError('aws executable not found')
+    assert timeout_result.preflight.provenance == 'aws_simulated'
 
     unavailable_result = aws_adapters.execute_mocked(
-        'sts.get_caller_identity', {}, None, None, executor=unavailable,
+        'sts.get_caller_identity', {}, None, None,
+        executor=({'error': 'FileNotFoundError', 'stderr': 'aws executable not found'},),
         expected_account_id='111122223333')
     assert unavailable_result.preflight.exit_code is None
     assert unavailable_result.preflight.error_class == 'FileNotFoundError'
@@ -199,20 +171,11 @@ def test_expected_account_required_before_any_executor_call():
 
 
 def test_complete_sts_and_account_mismatch_block_target():
-    calls = []
-
-    def executor(argv, **kwargs):
-        calls.append(argv)
-        if 'get-caller-identity' in argv:
-            return MockCompleted(json.dumps({'Account': '999988887777',
-                                             'Arn': 'arn:aws:iam::999988887777:user/wrong',
-                                             'UserId': 'AIDAEXAMPLE'}), '', 0)
-        return MockCompleted(json.dumps({'Role': {'RoleName': 'deploy'}}), '', 0)
-
+    identity = json.dumps({'Account': '999988887777',
+                           'Arn': 'arn:aws:iam::999988887777:user/wrong', 'UserId': 'AIDAEXAMPLE'})
     result = aws_adapters.execute_mocked(
-        'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1', executor=executor,
-        expected_account_id='111122223333')
-    assert len(calls) == 1
+        'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1',
+        executor=({'stdout': identity},), expected_account_id='111122223333')
     assert result.operation is None
     assert 'does not match' in '\n'.join(result.preflight.limitations)
 
@@ -223,30 +186,17 @@ def test_incomplete_sts_blocks_target_and_credentials_are_rejected():
         json.dumps({'Account': '111122223333', 'Arn': 'arn:aws:iam::111122223333:user/lab',
                     'UserId': 'AIDAEXAMPLE', 'Credentials': {'AccessKeyId': 'AKIA1234567890ABCDE'}}),
     ):
-        calls = []
-
-        def executor(argv, **kwargs):
-            calls.append(argv)
-            return MockCompleted(stdout, '', 0)
-
         result = aws_adapters.execute_mocked(
-            'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1', executor=executor,
+            'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1', executor=({'stdout': stdout},),
             expected_account_id='111122223333')
-        assert len(calls) == 1
         assert result.operation is None
+        assert result.preflight.provenance == 'aws_simulated'
 
 
 def test_invalid_target_parameters_precede_preflight():
-    calls = []
-
-    def executor(argv, **kwargs):
-        calls.append(argv)
-        return MockCompleted('{}', '', 0)
-
     with pytest.raises(aws_adapters.AwsAdapterError, match='invalid IAM role name'):
         aws_adapters.execute_mocked('iam.get_role', {'role_name': 'bad;rm'}, None, 'eu-north-1',
-                                    executor=executor, expected_account_id='111122223333')
-    assert calls == []
+                                    executor=({'stdout': '{}'},), expected_account_id='111122223333')
 
 
 def test_sensitive_argv_and_output_never_persist():

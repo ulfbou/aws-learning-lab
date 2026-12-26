@@ -1,8 +1,8 @@
 """Phase 2 code-owned, allowlisted AWS CLI adapters.
 
 This module performs no AWS call unless a caller explicitly enables live mode
-and supplies an executor. Phase 2 tests inject a mocked executor; no live mode
-is used by the interactive CLI.
+and supplies an executor. Mocked execution accepts prerecorded responses only;
+no live mode is used by the interactive CLI.
 """
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ class CommandEvidence:
     region: str | None = None
     limitations: list[str] = field(default_factory=list)
     raw_stdout: str | None = field(default=None, repr=False)
+    redacted: bool = False
 
 
 @dataclass
@@ -129,11 +130,11 @@ def _validate_resource_arns(values: Any) -> list[str]:
 
 def redact(text: str) -> tuple[str, bool]:
     patterns = (
-        r'(?i)(aws_access_key_id|aws_secret_access_key|aws_session_token|accessKeyId|secretAccessKey|sessionToken)\s*[:=]\s*["\']?[^\s,"\']+',
+        r'(?i)["\']?(aws_access_key_id|aws_secret_access_key|aws_session_token|accessKeyId|secretAccessKey|sessionToken)["\']?\s*[:=]\s*["\']?[^\s,"\']+["\']?',
         r'(?i)["\']?(Account|UserId|Arn)["\']?\s*:\s*["\'][^"\']+["\']',
         r'(?i)["\']?Account["\']?\s*[:=]\s*["\']?[0-9]{12}["\']?',
         r'arn:[a-z0-9-]+:[a-z0-9-]*:[^:\s]*:[^\s"\']+',
-        r'AKIA[0-9A-Z]{16}',
+        r'(?:AKIA|ASIA)[0-9A-Z]{16}',
     )
     changed = False
     result = text
@@ -263,6 +264,8 @@ def account_fingerprint(stdout: str) -> str | None:
         document = json.loads(stdout)
     except json.JSONDecodeError:
         return None
+    if not isinstance(document, dict):
+        return None
     account = document.get('Account')
     if not isinstance(account, str) or not re.fullmatch(r'[0-9]{12}', account):
         return None
@@ -272,6 +275,23 @@ def account_fingerprint(stdout: str) -> str | None:
 def validate_target_parameters(operation: str, parameters: dict[str, Any]) -> None:
     if not isinstance(parameters, dict):
         raise AwsAdapterError('target parameters must be a mapping')
+    required = {
+        'sts.get_caller_identity': set(),
+        'iam.get_role': {'role_name'},
+        'iam.list_attached_role_policies': {'role_name'},
+        'iam.get_policy_version': {'policy_arn', 'version_id'},
+        'iam.get_role_policy': {'role_name', 'policy_name'},
+        'iam.simulate_principal': {'policy_source_arn', 'action_names', 'resource_arns'},
+        'iam.simulate_custom': {'caller_arn', 'policy_document', 'action_names', 'resource_arns'},
+    }
+    if operation not in ALLOWED_OPERATIONS:
+        raise AwsAdapterError(f'operation is not allowlisted: {operation}')
+    expected = required.get(operation, set())
+    allowed = {'vpc_id'} if operation.startswith('ec2.') else expected
+    missing = expected - parameters.keys()
+    unknown = parameters.keys() - allowed
+    if missing or unknown:
+        raise AwsAdapterError(f'invalid target parameters: missing={sorted(missing)}, unknown={sorted(unknown)}')
     fixed_argv(operation, parameters, None, None)
 
 
@@ -309,6 +329,7 @@ def _run_command(argv: list[str], executor: Callable[..., Any], timeout: int) ->
         stdout_sha256=hashlib.sha256(stdout_bytes).hexdigest(),
         stderr_sha256=hashlib.sha256(stderr_bytes).hexdigest(),
         raw_stdout=raw_stdout_for_fingerprint,
+        redacted=stdout_redacted or stderr_redacted,
         provenance='aws_observed',
         account_fingerprint=account_fingerprint(raw_stdout_for_fingerprint) if argv[1:3] == ['sts', 'get-caller-identity'] else None,
         limitations=['AWS evidence is unavailable unless an authorized live run is separately enabled.'],
@@ -339,6 +360,7 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
     if preflight.exit_code != 0:
         preflight.limitations = ['Identity preflight failed; target operation was not invoked.',
                                  'An AWS error proves only that the attempted STS call returned that error.']
+        preflight.raw_stdout = None
         return AdapterResult(preflight=preflight, operation=None, allowed_live=True)
 
     try:
@@ -347,6 +369,8 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
         preflight.limitations = ['STS identity validation failed; target operation was not invoked.', str(exc)]
         preflight.error_class = 'STSIdentityValidationError'
         return AdapterResult(preflight=preflight, operation=None, allowed_live=True)
+    finally:
+        preflight.raw_stdout = None
 
     preflight.account_fingerprint = hashlib.sha256(account.encode('utf-8')).hexdigest()
     preflight.limitations = ['Identity preflight completed against the explicitly authorized account.',
@@ -357,6 +381,7 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
     operation_evidence.operation = operation
     operation_evidence.account_fingerprint = preflight.account_fingerprint
     operation_evidence.region = region
+    operation_evidence.raw_stdout = None
     operation_evidence.provenance = 'aws_observed'
     operation_evidence.limitations = ['An AWS error proves only that the attempted API call returned that error.',
                                       'AWS observation does not prove architectural packet or authorization behavior.']
@@ -365,18 +390,45 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
 
 
 def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | None,
-                   region: str | None, *, executor: Callable[..., Any], expected_account_id: str,
+                   region: str | None, *, executor: tuple[dict[str, Any], ...], expected_account_id: str,
                    timeout: int = 30) -> AdapterResult:
-    """Run an injected mock only; never a real AWS executor. It is not live mode."""
-    if executor is None:
-        raise AwsAdapterError('mocked execution requires an explicit executor')
+    """Evaluate prerecorded responses only; callable executors are never accepted."""
+    if type(executor) is not tuple or not executor or len(executor) > 2:
+        raise AwsAdapterError('mocked execution requires a tuple of one or two response mappings, not an executor')
+    for response in executor:
+        if (type(response) is not dict or set(response) - {'stdout', 'stderr', 'returncode', 'error'}
+                or type(response.get('stdout', '')) is not str or type(response.get('stderr', '')) is not str
+                or type(response.get('returncode', 0)) is not int
+                or response.get('error') not in (None, 'timeout', 'FileNotFoundError')):
+            raise AwsAdapterError('invalid mocked response')
+    if not isinstance(expected_account_id, str) or not re.fullmatch(r'[0-9]{12}', expected_account_id):
+        raise AwsAdapterError('expected_account_id must be a 12-digit AWS account ID')
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 300:
+        raise AwsAdapterError('timeout must be an integer from 1 to 300 seconds')
     validate_target_parameters(operation, parameters)
     preflight_argv = fixed_argv('sts.get_caller_identity', {}, profile, region)
-    preflight = _run_command(preflight_argv, executor, timeout)
+    responses = iter(executor)
+
+    def recorded_response(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        try:
+            response = next(responses)
+        except StopIteration as exc:
+            raise AwsAdapterError('missing mocked target response') from exc
+        if response.get('error') == 'timeout':
+            raise subprocess.TimeoutExpired(argv, timeout, output=response.get('stdout', ''),
+                                            stderr=response.get('stderr', ''))
+        if response.get('error') == 'FileNotFoundError':
+            raise FileNotFoundError(response.get('stderr', 'AWS CLI unavailable'))
+        return subprocess.CompletedProcess(argv, response.get('returncode', 0),
+                                           response.get('stdout', ''), response.get('stderr', ''))
+
+    preflight = _run_command(preflight_argv, recorded_response, timeout)
     preflight.operation = 'sts.get_caller_identity'
     preflight.region = region
+    preflight.provenance = 'aws_simulated'
     if preflight.exit_code != 0:
         preflight.limitations = ['Mocked STS preflight failed; target operation was not invoked.']
+        preflight.raw_stdout = None
         return AdapterResult(preflight=preflight, operation=None, allowed_live=False)
     try:
         account, _ = validate_sts_identity(preflight.raw_stdout or '', expected_account_id)
@@ -384,15 +436,17 @@ def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | No
         preflight.error_class = 'STSIdentityValidationError'
         preflight.limitations = ['Mocked STS identity validation failed; target operation was not invoked.', str(exc)]
         return AdapterResult(preflight=preflight, operation=None, allowed_live=False)
+    finally:
+        preflight.raw_stdout = None
 
     preflight.account_fingerprint = hashlib.sha256(account.encode('utf-8')).hexdigest()
-    preflight.provenance = 'aws_simulated'
     preflight.limitations = ['Mocked STS preflight only; no live AWS identity was observed.']
     operation_argv = fixed_argv(operation, parameters, profile, region)
-    operation_evidence = _run_command(operation_argv, executor, timeout)
+    operation_evidence = _run_command(operation_argv, recorded_response, timeout)
     operation_evidence.operation = operation
     operation_evidence.account_fingerprint = preflight.account_fingerprint
     operation_evidence.region = region
+    operation_evidence.raw_stdout = None
     operation_evidence.provenance = 'aws_simulated'
     operation_evidence.limitations = ['Mocked AWS response only; not a live AWS observation.',
                                       'An AWS error proves only that the attempted API call returned that error.',
@@ -409,8 +463,8 @@ def save_evidence(directory: Path, event_id: str, evidence: CommandEvidence) -> 
     stdout_path = evidence_dir / f'{prefix}.stdout.txt'
     stderr_path = evidence_dir / f'{prefix}.stderr.txt'
     meta_path = evidence_dir / f'{prefix}.meta.json'
-    stdout_path.write_text(stdout, encoding='utf-8')
-    stderr_path.write_text(stderr, encoding='utf-8')
+    stdout_path.write_bytes(stdout.encode('utf-8'))
+    stderr_path.write_bytes(stderr.encode('utf-8'))
     meta = {
         'event_id': event_id,
         'operation': evidence.operation,
@@ -426,7 +480,7 @@ def save_evidence(directory: Path, event_id: str, evidence: CommandEvidence) -> 
         'region': evidence.region,
         'provenance': evidence.provenance,
         'limitations': evidence.limitations,
-        'redacted': stdout_changed or stderr_changed,
+        'redacted': evidence.redacted or stdout_changed or stderr_changed,
     }
     temporary = meta_path.with_name(meta_path.name + '.tmp')
     temporary.write_text(json.dumps(meta, sort_keys=True, indent=2) + '\n', encoding='utf-8')

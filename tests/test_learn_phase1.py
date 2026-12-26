@@ -90,7 +90,7 @@ def test_offline_adapter_uses_existing_iam_evaluator():
     stdout, stderr, provenance, _ = learn_adapters.run_adapter('iam_evaluate', scenario)
     assert 'SIMULATED' in stdout
     assert stderr == ''
-    assert provenance == 'aws_simulated'
+    assert provenance == 'derived'
 
 
 def test_perturbation_changes_boundary_result():
@@ -116,6 +116,7 @@ def run_complete_session(tmp_path):
     inputs = '\n'.join([
         'boundary', 'boundary-explicit', 'simulator',
         'The boundary is the strongest current explanation; identity may also need inspection.',
+        'remove-boundary',
         'Remove the boundary and the request becomes allowed in the fixture.',
         'simulate-request',
         'It checks the exact policy layers and avoids guessing; it cannot prove live authorization.',

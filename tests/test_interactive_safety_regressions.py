@@ -1,0 +1,252 @@
+"""Regressions for offline execution and persisted session boundaries."""
+import hashlib
+import json
+import subprocess
+import sys
+
+import pytest
+
+from conftest import LIB_PYTHON, REPO_ROOT
+
+sys.path.insert(0, str(LIB_PYTHON))
+import aws_adapters
+import learn_cli
+import learn_schema
+import learn_session
+
+
+@pytest.mark.parametrize('use_subprocess', [True, False])
+def test_mocked_execution_rejects_all_callable_executors(use_subprocess, monkeypatch):
+    called = []
+    def forbidden(*args, **kwargs):
+        called.append(True)
+        raise AssertionError('executor must not be invoked')
+    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+    executor = subprocess.run if use_subprocess else forbidden
+    with pytest.raises(aws_adapters.AwsAdapterError, match='response mappings'):
+        aws_adapters.execute_mocked('sts.get_caller_identity', {}, None, None,
+                                    executor=executor, expected_account_id='111122223333')
+    assert called == []
+
+
+def test_mocked_failure_never_claims_an_aws_observation():
+    result = aws_adapters.execute_mocked(
+        'sts.get_caller_identity', {}, None, None,
+        executor=({'stderr': 'AccessDenied', 'returncode': 254},),
+        expected_account_id='111122223333')
+    assert result.operation is None
+    assert result.preflight.provenance == 'aws_simulated'
+    assert result.preflight.raw_stdout is None
+
+
+def test_session_identifier_cannot_escape_external_workspace(tmp_path, monkeypatch):
+    root = tmp_path / 'repo'
+    root.mkdir()
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    with pytest.raises(learn_session.SessionError, match='session ID'):
+        learn_session.resolve_session(root, '..')
+
+
+def test_replay_recovers_a_completed_step_after_stale_checkpoint(tmp_path):
+    directory = tmp_path / 'session'
+    directory.mkdir()
+    checkpoint = {'current_step': 'before', 'status': 'in_progress'}
+    (directory / 'session.json').write_text(json.dumps(checkpoint), encoding='utf-8')
+    (directory / 'events.jsonl').write_text(json.dumps({
+        'sequence': 1, 'type': 'step_advanced', 'payload': {'from': 'before', 'to': 'after'}
+    }) + '\n', encoding='utf-8')
+    session, _ = learn_session.load_session(directory)
+    assert session['current_step'] == 'after'
+
+
+def test_prediction_is_required_on_every_evidence_path():
+    scenario = learn_schema.load_scenario(learn_cli.fixture_scenario_path(REPO_ROOT))
+    scenario['steps']['observe_brief']['options'].append(
+        {'id': 'skip', 'label': 'Skip prediction', 'next': 'evidence_identity'})
+    with pytest.raises(learn_schema.ScenarioError, match='before a prediction'):
+        learn_schema.validate_scenario(scenario)
+
+
+def test_session_rejects_changed_scenario(tmp_path, monkeypatch):
+    path = tmp_path / 'scenario.yaml'
+    path.write_text(learn_cli.fixture_scenario_path(REPO_ROOT).read_text(encoding='utf-8'), encoding='utf-8')
+    scenario = learn_schema.load_scenario(path)
+    session = {'scenario_id': scenario['id'], 'scenario_digest': learn_session.scenario_digest(path)}
+    monkeypatch.setattr(learn_cli, 'fixture_scenario_path', lambda root: path)
+    path.write_text(path.read_text(encoding='utf-8') + '\n', encoding='utf-8')
+    with pytest.raises(learn_session.SessionError, match='scenario has changed'):
+        learn_cli._session_scenario(tmp_path, session)
+
+
+def test_resume_recovers_committed_choice_before_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    learn_session.append_event(directory, session, 'choice_recorded', 'observe_brief',
+                               {'option_id': 'identity', 'label': 'identity'}, 'learner_claim')
+    learn_session.append_event(directory, session, 'session_paused', 'observe_brief',
+                               {'reason': 'ctrl-c'}, 'learner_claim')
+    monkeypatch.setattr('builtins.input', lambda _: 'quit')
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    session, events = learn_session.load_session(directory)
+    assert session['current_step'] == 'predict_identity'
+    assert len([e for e in events if e['type'] == 'choice_recorded']) == 1
+    assert any(e['type'] == 'step_advanced' and e['payload'].get('to') == 'predict_identity' for e in events)
+
+
+def test_operation_completion_without_evidence_is_not_skipped(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    learn_session.append_event(directory, session, 'step_advanced', 'select_evidence',
+                               {'from': 'select_evidence', 'to': 'evidence_identity'}, 'derived')
+    learn_session.append_event(directory, session, 'operation_completed', 'evidence_identity',
+                               {'operation': 'identity_match'}, 'fixture')
+    monkeypatch.setattr('builtins.input', lambda _: 'quit')
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    _, events = learn_session.load_session(directory)
+    evidence = [e for e in events if e['type'] == 'evidence_viewed']
+    assert len(evidence) == 1
+    assert all((directory / ref).is_file() for ref in evidence[0]['evidence_refs'])
+
+
+def test_completed_operation_recovers_evidence_without_reexecution(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    learn_session.append_event(directory, session, 'step_advanced', 'select_evidence',
+                               {'from': 'select_evidence', 'to': 'evidence_identity'}, 'derived')
+    refs = learn_session.save_evidence(directory, 'saved', 'identity_match', 'saved output', '', 'fixture', {})
+    learn_session.append_event(directory, session, 'operation_completed', 'evidence_identity',
+                               {'operation': 'identity_match'}, 'fixture', refs)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('completed operation must not run again')
+    monkeypatch.setattr(learn_cli.learn_adapters, 'run_adapter', forbidden)
+    monkeypatch.setattr('builtins.input', lambda _: 'quit')
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    _, events = learn_session.load_session(directory)
+    assert len([e for e in events if e['type'] == 'operation_completed']) == 1
+    assert any(e['type'] == 'evidence_viewed' and e['evidence_refs'] == refs for e in events)
+
+
+@pytest.mark.parametrize('operation,parameters', [
+    ('iam.get_role', {}),
+    ('iam.get_role', {'role_name': 'deploy', 'unexpected': 'value'}),
+    ('sts.get_caller_identity', {'unexpected': 'value'}),
+])
+def test_invalid_parameter_sets_fail_before_preflight(operation, parameters):
+    called = []
+    def executor(*args, **kwargs):
+        called.append(True)
+        raise AssertionError('preflight must not run')
+    with pytest.raises(aws_adapters.AwsAdapterError, match='invalid target parameters'):
+        aws_adapters.execute(operation, parameters, 'lab', 'eu-north-1', executor=executor,
+                             allow_live=True, expected_account_id='111122223333')
+    assert called == []
+
+
+def test_live_seam_passes_fixed_argv_and_execution_options_to_mock():
+    calls = []
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    def executor(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, identity if len(calls) == 1 else '{}', '')
+    result = aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab', 'eu-north-1',
+                                  executor=executor, allow_live=True, expected_account_id='111122223333',
+                                  timeout=17)
+    assert result.operation is not None
+    assert len(calls) == 2
+    assert calls[0][0][:3] == ['aws', 'sts', 'get-caller-identity']
+    assert calls[1][0][:3] == ['aws', 'iam', 'get-role']
+    assert all(kwargs == {'capture_output': True, 'text': True, 'timeout': 17,
+                          'shell': False, 'check': False} for _, kwargs in calls)
+    assert result.preflight.raw_stdout is None and result.operation.raw_stdout is None
+
+
+def test_non_object_sts_response_fails_closed():
+    result = aws_adapters.execute_mocked('sts.get_caller_identity', {}, None, None,
+                                         executor=({'stdout': '[]'},),
+                                         expected_account_id='111122223333')
+    assert result.operation is None
+    assert result.preflight.error_class == 'STSIdentityValidationError'
+    assert result.preflight.raw_stdout is None
+
+
+def test_quoted_credentials_are_redacted_and_hashes_match_disk(tmp_path):
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    secret = 'synthetic-sensitive-value'
+    result = aws_adapters.execute_mocked(
+        'iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1',
+        executor=({'stdout': identity}, {'stdout': json.dumps({'SecretAccessKey': secret}) + '\n'}),
+        expected_account_id='111122223333')
+    assert result.operation is not None
+    refs = aws_adapters.save_evidence(tmp_path, 'event', result.operation)
+    stdout = (tmp_path / refs[0]).read_bytes()
+    metadata = json.loads((tmp_path / refs[2]).read_text(encoding='utf-8'))
+    assert secret.encode() not in stdout
+    assert metadata['redacted'] is True
+    assert metadata['stdout_sha256'] == hashlib.sha256(stdout).hexdigest()
+
+
+def test_perturbation_choices_change_distinct_assumptions():
+    scenario = learn_schema.load_scenario(learn_cli.fixture_scenario_path(REPO_ROOT))
+    options = scenario['steps']['perturbation']['options']
+    assert {option['id'] for option in options} == {'remove-boundary', 'change-resource'}
+    outputs = [learn_cli.learn_adapters.run_adapter(scenario['steps'][option['next']]['operation'], scenario)
+               for option in options]
+    assert 'remove the permissions boundary' in outputs[0][0]
+    assert 'outside the denied prefix' in outputs[1][0]
+    assert all(result[3]['baseline'] == 'explicitDeny' and result[3]['perturbed'] == 'allowed'
+               for result in outputs)
+
+
+def test_evidence_control_displays_recorded_source_and_limitations(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    refs = learn_session.save_evidence(directory, 'saved', 'identity_match', 'fixture evidence', '', 'fixture', {})
+    learn_session.append_event(directory, session, 'evidence_viewed', 'evidence_identity', {}, 'fixture', refs)
+    learn_cli._show_evidence(directory)
+    output = capsys.readouterr().out
+    assert 'fixture evidence' in output
+    assert 'provenance=fixture' in output
+    assert 'Limitation:' in output
+
+
+def test_completed_session_resume_does_not_duplicate_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    learn_session.append_event(directory, session, 'step_advanced', 'transfer_reflection',
+                               {'from': 'transfer_reflection', 'to': 'end'}, 'derived')
+    learn_session.append_event(directory, session, 'session_completed', 'end', {}, 'derived')
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    session, events = learn_session.load_session(directory)
+    assert len([event for event in events if event['type'] == 'session_completed']) == 1
+    assert learn_session.report_markdown(session, events, scenario) == learn_session.report_markdown(session, events, scenario)
+
+
+def test_offline_investigation_never_starts_a_subprocess(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    _, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('offline investigation must not start a subprocess')
+    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+    answers = iter(['identity', 'identity-missing', 'boundary', 'Revised hypothesis.',
+                    'change-resource', 'The changed resource is allowed.', 'simulate-request',
+                    'Inspect the exact request; this remains a model.'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    session, events = learn_session.load_session(directory)
+    assert session['status'] == 'completed'
+    kinds = [event['type'] for event in events]
+    assert kinds.index('prediction_committed') < kinds.index('evidence_viewed')

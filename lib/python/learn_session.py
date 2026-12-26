@@ -21,7 +21,7 @@ def utc_now() -> str:
 def session_base(repository: Path) -> Path:
     base = os.environ.get('COLLAB_DOWNLOAD')
     resolved = Path(base).resolve() if base else (repository.resolve().parent / '.dx').resolve()
-    root = resolved / 'labs' / 'sessions'
+    root = (resolved / 'labs' / 'sessions').resolve()
     if repository.resolve() == root or repository.resolve() in root.parents:
         raise SessionError('session destination must be outside the repository')
     return root
@@ -87,11 +87,11 @@ def create_session(repository: Path, scenario_id: str, scenario_path: Path,
 
 def append_event(directory: Path, session: dict[str, Any], event_type: str, step: str,
                  payload: dict[str, Any], provenance: str,
-                 evidence_refs: list[str] | None = None) -> dict[str, Any]:
+                 evidence_refs: list[str] | None = None, event_id: str | None = None) -> dict[str, Any]:
     events = replay_events(directory)
     sequence = events[-1]['sequence'] + 1 if events else 1
     event = {
-        'event_id': str(uuid.uuid4()),
+        'event_id': event_id or str(uuid.uuid4()),
         'sequence': sequence,
         'timestamp': utc_now(),
         'step': step,
@@ -147,6 +147,19 @@ def load_session(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]
     except (OSError, json.JSONDecodeError) as exc:
         raise SessionError(f'cannot read session checkpoint: {exc}') from exc
     events = replay_events(directory)
+    for event in events:
+        payload = event.get('payload', {})
+        if event.get('type') == 'step_advanced' and isinstance(payload.get('to'), str):
+            session['current_step'] = payload['to']
+            session['status'] = 'in_progress'
+        elif event.get('type') == 'session_paused':
+            if payload.get('reset') and isinstance(payload.get('to'), str):
+                session['current_step'] = payload['to']
+                session['status'] = 'in_progress'
+            else:
+                session['status'] = 'paused'
+        elif event.get('type') == 'session_completed':
+            session['status'] = 'completed'
     return session, events
 
 
@@ -161,11 +174,17 @@ def update_checkpoint(directory: Path, session: dict[str, Any], status: str,
 def resolve_session(repository: Path, session_id: str | None) -> Path:
     base = ensure_safe_base(repository)
     if session_id:
-        candidate = base / session_id
-        if not candidate.is_dir():
+        try:
+            if str(uuid.UUID(session_id)) != session_id:
+                raise ValueError('not canonical')
+        except (ValueError, AttributeError) as exc:
+            raise SessionError('session ID must be a canonical UUID') from exc
+        candidate = (base / session_id).resolve()
+        if candidate.parent != base or not candidate.is_dir():
             raise SessionError(f'unknown session id {session_id!r}')
         return candidate
-    candidates = sorted(p for p in base.iterdir() if p.is_dir() and (p / 'session.json').is_file())
+    candidates = sorted(p for p in base.iterdir()
+                        if p.resolve().parent == base and p.is_dir() and (p / 'session.json').is_file())
     if not candidates:
         raise SessionError('no sessions exist; start one with bin/labs learn start iam-boundary --offline')
     if len(candidates) > 1:
