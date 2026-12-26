@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import labs
+import learn_cli
 
 NOT_AUTHORIZATION = ('Metadata declares intended limits; it does not authorize execution. '
                      'Read the README before running anything.')
@@ -87,6 +88,37 @@ def build_parser(schema: dict) -> argparse.ArgumentParser:
     shower = commands.add_parser('show', help='Show one lab by id', allow_abbrev=False,
                                  description='Show one lab by id.')
     shower.add_argument('id', help='Lab id, as printed by "labs list"')
+
+    learn = commands.add_parser('learn', help='Run the offline interactive investigation CLI',
+                                allow_abbrev=False,
+                                description='Offline interactive investigation CLI. No AWS calls.')
+    learn_sub = learn.add_subparsers(dest='learn_command', required=True, metavar='COMMAND')
+    learn_sub.add_parser('list', help='List interactive investigations', allow_abbrev=False).add_argument('--json', action='store_true')
+
+    starter = learn_sub.add_parser('start', help='Start an interactive investigation', allow_abbrev=False)
+    starter.add_argument('scenario_id')
+    starter.add_argument('--profile')
+    starter.add_argument('--region')
+    starter.add_argument('--offline', action='store_true')
+
+    resume = learn_sub.add_parser('resume', help='Resume a session', allow_abbrev=False)
+    resume.add_argument('session_id', nargs='?')
+
+    status = learn_sub.add_parser('status', help='Show session status', allow_abbrev=False)
+    status.add_argument('session_id', nargs='?')
+    status.add_argument('--json', action='store_true')
+
+    report = learn_sub.add_parser('report', help='Write a Markdown report', allow_abbrev=False)
+    report.add_argument('session_id', nargs='?')
+    report.add_argument('--output', type=Path)
+
+    reset = learn_sub.add_parser('reset', help='Reset progress without AWS cleanup', allow_abbrev=False)
+    reset.add_argument('session_id')
+
+    cleanup = learn_sub.add_parser('cleanup', help='Cleanup is unavailable in Phase 1', allow_abbrev=False)
+    cleanup.add_argument('session_id')
+    cleanup.add_argument('--plan', action='store_true')
+    cleanup.add_argument('--execute', action='store_true')
     return parser
 
 
@@ -206,6 +238,8 @@ def command_show(records: list[labs.LabRecord], lab_id: str) -> int:
 
 
 def main(argv: list[str] | None = None, default_root: Path | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
     root_hint = Path(default_root or Path.cwd())
     # The schema drives the CLI choices, so load it before parsing arguments.
     pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -218,6 +252,8 @@ def main(argv: list[str] | None = None, default_root: Path | None = None) -> int
         print(f'labs: {exc}', file=sys.stderr)
         return 2
     args = build_parser(schema).parse_args(argv)
+    if args.command == 'learn':
+        return learn_cli.main(argv[argv.index('learn') + 1:], root)
     records = labs.discover(root)
     if args.command == 'list':
         return command_list(records, args)
