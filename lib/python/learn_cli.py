@@ -185,6 +185,12 @@ def _show_evidence(directory: Path) -> None:
             output = paths[0].read_text(encoding='utf-8')
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise learn_session.SessionError(f'cannot read recorded evidence: {exc}') from exc
+        stdout_bytes = paths[0].read_bytes()
+        stderr_bytes = paths[1].read_bytes()
+        if metadata.get('stdout_sha256') != learn_session.sha256_bytes(stdout_bytes):
+            raise learn_session.SessionError('recorded stdout SHA-256 does not match the evidence file')
+        if metadata.get('stderr_sha256') != learn_session.sha256_bytes(stderr_bytes):
+            raise learn_session.SessionError('recorded stderr SHA-256 does not match the evidence file')
         print(f"Evidence: {event['step']} provenance={event['provenance']} timestamp={event['timestamp']}")
         print(output)
         for limitation in metadata.get('limitations', []):
@@ -248,7 +254,20 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                     if answer == 'help':
                         _show_interactive_help()
                     elif answer == 'back':
-                        print('Back is not available before a fixed branch has been committed; it cannot undo revealed evidence.')
+                        print('Back is available only where no committed evidence or external action would be undone.')
+                        if not visited:
+                            print('Nothing reversible is available at this step.')
+                        else:
+                            target = visited[-1]
+                            if any(e.get('type') == 'evidence_viewed' for e in learn_session.replay_events(directory)):
+                                print('Back refused: evidence at this branch is already committed.')
+                            else:
+                                visited.pop()
+                                learn_session.append_event(directory, session, 'step_advanced', current,
+                                                           {'from': current, 'to': target, 'back': True}, 'derived')
+                                learn_session.update_checkpoint(directory, session, 'in_progress', target)
+                                current = target
+                                break
                     elif answer == 'evidence':
                         _show_evidence(directory)
                     elif answer == 'status':

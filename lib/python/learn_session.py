@@ -114,7 +114,8 @@ def replay_events(directory: Path) -> list[dict[str, Any]]:
         raise SessionError('events.jsonl is missing')
     events = []
     trailing = []
-    for raw in path.read_text(encoding='utf-8').splitlines():
+    lines = path.read_text(encoding='utf-8').splitlines()
+    for raw in lines:
         if not raw:
             continue
         try:
@@ -122,18 +123,23 @@ def replay_events(directory: Path) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             trailing.append(raw)
             continue
-        if not isinstance(event, dict):
+        required = {'sequence', 'type', 'payload'}
+        if not isinstance(event, dict) or not required.issubset(event) or not isinstance(event['payload'], dict):
             trailing.append(raw)
             continue
         events.append(event)
     if trailing:
         quarantine = directory / 'events.truncated.jsonl'
+        if quarantine.exists():
+            quarantine = directory / 'events.truncated.jsonl'
         quarantine.write_text('\n'.join(trailing) + '\n', encoding='utf-8')
         raise SessionError('corrupted or truncated trailing event record detected and quarantined')
     expected = 1
     for event in events:
         if event.get('sequence') != expected:
             raise SessionError(f'non-monotonic event sequence: expected {expected}, got {event.get("sequence")}')
+        if event.get('provenance') is not None and event.get('provenance') not in ('aws_observed', 'aws_simulated', 'fixture', 'learner_claim', 'derived'):
+            raise SessionError(f'invalid provenance enum in event sequence {expected}')
         expected += 1
     return events
 
@@ -218,6 +224,50 @@ def redact(text: str) -> tuple[str, bool]:
     return redacted, changed
 
 
+def record_aws_adapter_result(directory: Path, session: dict[str, Any], step: str,
+                             result: Any) -> list[dict[str, Any]]:
+    """Persist preflight and target AWS evidence and a replayable event sequence."""
+    import aws_adapters
+    recorded = []
+    preflight_refs = save_adapter_evidence(directory, str(uuid.uuid4()), result.preflight)
+    recorded.append(append_event(directory, session, 'operation_requested', step,
+                                {'operation': result.preflight.operation,
+                                 'profile': session.get('selected_profile'),
+                                 'region': session.get('selected_region'),
+                                 'mocked': not result.allowed_live},
+                                'aws_simulated' if not result.allowed_live else 'aws_observed', preflight_refs))
+    recorded.append(append_event(directory, session, 'operation_completed', step,
+                                {'operation': result.preflight.operation,
+                                 'exit_code': result.preflight.exit_code,
+                                 'error_class': result.preflight.error_class,
+                                 'account_fingerprint': result.preflight.account_fingerprint},
+                                'aws_simulated' if not result.allowed_live else 'aws_observed', preflight_refs))
+    if result.operation is not None:
+        target_refs = save_adapter_evidence(directory, str(uuid.uuid4()), result.operation)
+        recorded.append(append_event(directory, session, 'operation_requested', step,
+                                    {'operation': result.operation.operation,
+                                     'profile': session.get('selected_profile'),
+                                     'region': session.get('selected_region'),
+                                     'mocked': not result.allowed_live},
+                                    'aws_simulated' if not result.allowed_live else 'aws_observed', target_refs))
+        recorded.append(append_event(directory, session, 'operation_completed', step,
+                                    {'operation': result.operation.operation,
+                                     'exit_code': result.operation.exit_code,
+                                     'error_class': result.operation.error_class,
+                                     'account_fingerprint': result.operation.account_fingerprint},
+                                    'aws_simulated' if not result.allowed_live else 'aws_observed', target_refs))
+        recorded.append(append_event(directory, session, 'evidence_viewed', step,
+                                    {'operation': result.operation.operation,
+                                     'recovered': False},
+                                    'aws_simulated' if not result.allowed_live else 'aws_observed', target_refs))
+    return recorded
+
+
+def save_adapter_evidence(directory: Path, event_id: str, evidence: Any) -> list[str]:
+    import aws_adapters
+    return aws_adapters.save_evidence(directory, event_id, evidence)
+
+
 def save_evidence(directory: Path, event_id: str, operation: str, stdout: str,
                   stderr: str, provenance: str, metadata_extra: dict[str, Any],
                   exit_code: int = 0, timeout: bool = False) -> list[str]:
@@ -257,6 +307,11 @@ def report_markdown(session: dict[str, Any], events: list[dict[str, Any]], scena
             lines.append(f'  - `{json.dumps(event["payload"], sort_keys=True)}`')
             if event['evidence_refs']:
                 lines.append('  - Evidence: ' + ', '.join(f'`{ref}`' for ref in event['evidence_refs']))
+    lines += ['', '## Event provenance', '']
+    for event in events:
+        lines.append(f'- `{event["sequence"]}` **{event["type"]}** at `{event["timestamp"]}` — `{event["provenance"]}`')
+        if event.get('evidence_refs'):
+            lines.append('  - Evidence: ' + ', '.join(f'`{ref}`' for ref in event['evidence_refs']))
     lines += ['', '## Evidence limitations', '']
     for limitation in scenario.get('fixture', {}).get('limitations', []):
         lines.append(f'- {limitation}')

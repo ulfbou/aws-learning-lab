@@ -151,7 +151,7 @@ def test_allow_live_false_never_invokes_executor():
         return MockCompleted('{}', '', 0)
 
     with pytest.raises(aws_adapters.AwsAdapterError, match='prohibited when allow_live=False'):
-        aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1',
+        aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
                              executor=executor, allow_live=False,
                              expected_account_id='111122223333')
     assert calls == []
@@ -165,7 +165,7 @@ def test_expected_account_required_before_any_executor_call():
         return MockCompleted('{}', '', 0)
 
     with pytest.raises(aws_adapters.AwsAdapterError, match='expected_account_id is required'):
-        aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, None, 'eu-north-1',
+        aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
                              executor=executor, allow_live=True)
     assert calls == []
 
@@ -208,6 +208,59 @@ def test_sensitive_argv_and_output_never_persist():
     assert '111122223333' not in json.dumps(sanitized)
     assert 'arn:aws:' not in json.dumps(sanitized)
     assert 'lab-profile' not in json.dumps(sanitized)
+
+
+def test_live_profile_region_and_cost_gates():
+    def executor(*args, **kwargs):
+        raise AssertionError('blocked live executor must not run')
+
+    for profile, region, cost in ((None, 'eu-north-1', True), ('lab-profile', None, True),
+                                  ('lab-profile', 'eu-north-1', False)):
+        with pytest.raises(aws_adapters.AwsAdapterError):
+            aws_adapters.execute('sts.get_caller_identity', {}, profile, region,
+                                 executor=executor, allow_live=True,
+                                 expected_account_id='111122223333', cost_authorized=cost)
+
+
+def test_bounded_output_and_failure_classification():
+    timeout = aws_adapters.execute_mocked(
+        'sts.get_caller_identity', {}, 'lab-profile', 'eu-north-1',
+        executor=({'error': 'timeout', 'stdout': 'x' * 5000, 'stderr': 'timed out'},),
+        expected_account_id='111122223333', max_output_bytes=1024)
+    assert timeout.preflight.timeout is True
+    assert timeout.preflight.error_class == 'timeout'
+    assert 'Timeout' in timeout.preflight.limitations[-1]
+
+    denied = aws_adapters.execute_mocked(
+        'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+        executor=({'stdout': json.dumps({'Account': '111122223333',
+                                         'Arn': 'arn:aws:iam::111122223333:user/lab',
+                                         'UserId': 'AIDAEXAMPLE'})},
+                  {'stderr': 'AccessDenied: not authorized', 'returncode': 254}),
+        expected_account_id='111122223333')
+    assert denied.operation is not None
+    assert 'AccessDenied' in denied.operation.limitations[-1]
+
+
+def test_mocked_result_persists_in_learner_session(tmp_path, monkeypatch):
+    from conftest import LIB_PYTHON
+    sys.path.insert(0, str(LIB_PYTHON))
+    import learn_session
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    directory = tmp_path / 'session'
+    directory.mkdir()
+    (directory / 'evidence').mkdir()
+    (directory / 'events.jsonl').touch()
+    session = {'session_id': 'test', 'selected_profile': 'lab-profile', 'selected_region': 'eu-north-1'}
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    result = aws_adapters.execute_mocked(
+        'iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+        executor=({'stdout': identity}, {'stdout': '{}'}),
+        expected_account_id='111122223333')
+    events = learn_session.record_aws_adapter_result(directory, session, 'aws_evidence', result)
+    assert any(e['type'] == 'operation_completed' for e in events)
+    assert any(e['type'] == 'evidence_viewed' for e in events)
 
 
 def test_no_executor_or_live_fallback():

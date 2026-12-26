@@ -143,8 +143,8 @@ def test_invalid_parameter_sets_fail_before_preflight(operation, parameters):
         called.append(True)
         raise AssertionError('preflight must not run')
     with pytest.raises(aws_adapters.AwsAdapterError, match='invalid target parameters'):
-        aws_adapters.execute(operation, parameters, 'lab', 'eu-north-1', executor=executor,
-                             allow_live=True, expected_account_id='111122223333')
+        aws_adapters.execute(operation, parameters, 'lab-profile', 'eu-north-1', executor=executor,
+                             allow_live=True, expected_account_id='111122223333', cost_authorized=True)
     assert called == []
 
 
@@ -155,9 +155,9 @@ def test_live_seam_passes_fixed_argv_and_execution_options_to_mock():
     def executor(argv, **kwargs):
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, identity if len(calls) == 1 else '{}', '')
-    result = aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab', 'eu-north-1',
+    result = aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
                                   executor=executor, allow_live=True, expected_account_id='111122223333',
-                                  timeout=17)
+                                  timeout=17, cost_authorized=True)
     assert result.operation is not None
     assert len(calls) == 2
     assert calls[0][0][:3] == ['aws', 'sts', 'get-caller-identity']
@@ -191,6 +191,25 @@ def test_quoted_credentials_are_redacted_and_hashes_match_disk(tmp_path):
     assert secret.encode() not in stdout
     assert metadata['redacted'] is True
     assert metadata['stdout_sha256'] == hashlib.sha256(stdout).hexdigest()
+
+
+def test_strict_malformed_schema_fields_fail_actionably():
+    scenario = learn_schema.load_scenario(learn_cli.fixture_scenario_path(REPO_ROOT))
+    scenario['completion'] = {'summary': 'missing title'}
+    with pytest.raises(learn_schema.ScenarioError, match='completion'):
+        learn_schema.validate_scenario(scenario)
+
+
+def test_reversible_back_does_not_cross_revealed_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    path = learn_cli.fixture_scenario_path(REPO_ROOT)
+    scenario = learn_schema.load_scenario(path)
+    session, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    answers = iter(['boundary', 'back', 'quit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    session, events = learn_session.load_session(directory)
+    assert any(e.get('payload', {}).get('back') is True for e in events)
 
 
 def test_perturbation_choices_change_distinct_assumptions():

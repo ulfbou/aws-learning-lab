@@ -11,6 +11,7 @@ SCHEMA_KEYS = {'schema_version', 'id', 'title', 'week', 'objective', 'prerequisi
 VARIABLE_TYPES = {'string', 'integer', 'boolean', 'choice'}
 STEP_KEYS = {'kind', 'prompt', 'options', 'operation', 'next', 'variable', 'choices'}
 STEP_KINDS = {'choice', 'prediction', 'reflection', 'operation', 'evidence', 'transfer', 'end'}
+MODE_KEYS = frozenset({'offline', 'aws-read', 'hybrid'})
 
 
 class ScenarioError(Exception):
@@ -61,7 +62,13 @@ def validate_scenario(data: Any) -> None:
         raise ScenarioError('schema_version must be 1')
     if not isinstance(data['id'], str) or not data['id']:
         raise ScenarioError('id must be a non-empty string')
-    if data['mode'] not in ('offline', 'aws-read', 'hybrid'):
+    if not isinstance(data['title'], str) or not data['title'].strip():
+        raise ScenarioError('title must be a non-empty string')
+    if not isinstance(data['objective'], str) or not data['objective'].strip():
+        raise ScenarioError('objective must be a non-empty string')
+    if not isinstance(data['cost_policy'], str) or not data['cost_policy'].strip():
+        raise ScenarioError('cost_policy must be a non-empty string')
+    if data['mode'] not in MODE_KEYS:
         raise ScenarioError('mode must be offline, aws-read or hybrid')
     if data['mode'] != 'offline':
         raise ScenarioError('Phase 1 only permits mode: offline')
@@ -83,8 +90,14 @@ def validate_scenario(data: Any) -> None:
             raise ScenarioError(f'variable {name!r} has unknown fields')
         if spec.get('type') not in VARIABLE_TYPES:
             raise ScenarioError(f'variable {name!r} has unsupported type')
-        if 'enum' in spec and (not isinstance(spec['enum'], list) or not spec['enum']):
-            raise ScenarioError(f'variable {name!r} enum must be a non-empty list')
+        if set(spec) != ({'type', 'enum'} if spec.get('type') == 'choice' else {'type'} | ({'enum'} if 'enum' in spec else set()) | ({'minimum', 'maximum'} if spec.get('type') in ('integer', 'choice') else set())):
+            raise ScenarioError(f'variable {name!r} has inconsistent typed fields')
+        if 'enum' in spec and (not isinstance(spec['enum'], list) or not spec['enum'] or
+                               not all(isinstance(v, str) for v in spec['enum'])):
+            raise ScenarioError(f'variable {name!r} enum must be a non-empty list of strings')
+        if spec.get('type') == 'integer' and 'minimum' in spec and 'maximum' in spec:
+            if not isinstance(spec['minimum'], int) or isinstance(spec['minimum'], bool) or not isinstance(spec['maximum'], int) or isinstance(spec['maximum'], bool) or spec['minimum'] > spec['maximum']:
+                raise ScenarioError(f'variable {name!r} has invalid integer bounds')
     steps = data['steps']
     if not isinstance(steps, dict) or not steps:
         raise ScenarioError('steps must be a non-empty mapping')
@@ -103,6 +116,9 @@ def validate_scenario(data: Any) -> None:
             raise ScenarioError(f'step {step_id!r} has unsafe operation interpolation')
         if kind in ('choice', 'prediction', 'transfer'):
             _validate_options(step_id, step)
+        else:
+            if 'options' in step:
+                raise ScenarioError(f'step {step_id!r} of kind {kind} cannot have options')
         if kind in ('operation', 'evidence'):
             operation = step.get('operation')
             if operation not in ('iam_evaluate', 'identity_match', 'boundary_match', 'iam_perturbation',
@@ -110,9 +126,16 @@ def validate_scenario(data: Any) -> None:
                 raise ScenarioError(f'step {step_id!r} has unregistered operation {operation!r}')
             if kind == 'evidence' and operation not in ('identity_match', 'boundary_match'):
                 raise ScenarioError(f'evidence step {step_id!r} has unsupported evidence operation')
-        if kind not in ('choice', 'prediction', 'transfer', 'end'):
-            if not isinstance(step.get('next'), str):
-                raise ScenarioError(f'step {step_id!r} requires next')
+        if kind in ('choice', 'prediction', 'transfer'):
+            if set(step) - STEP_KEYS or 'next' in step:
+                raise ScenarioError(f'step {step_id!r} must use fixed options and must not have a direct next')
+        elif kind == 'end':
+            if set(step) - {'kind', 'prompt', 'next'}:
+                raise ScenarioError(f'step {step_id!r} has unsupported end-step fields')
+            if 'next' in step and not isinstance(step['next'], str):
+                raise ScenarioError(f'step {step_id!r} end target must be a step ID')
+        elif not isinstance(step.get('next'), str):
+            raise ScenarioError(f'step {step_id!r} requires next')
         _reject_interpolation(step_id, step)
     if 'observe_brief' not in steps:
         raise ScenarioError("missing required start step 'observe_brief'")
@@ -122,8 +145,17 @@ def validate_scenario(data: Any) -> None:
         raise ScenarioError("step 'end' must use kind end")
     _validate_targets(steps)
     _validate_graph(steps)
-    if not isinstance(data.get('completion'), dict):
+    completion = data.get('completion')
+    if not isinstance(completion, dict):
         raise ScenarioError('completion must be a mapping')
+    if set(completion) != {'report_title', 'summary'}:
+        raise ScenarioError('completion requires only report_title and summary')
+    if not isinstance(completion['report_title'], str) or not isinstance(completion['summary'], str):
+        raise ScenarioError('completion report_title and summary must be strings')
+    if 'fixture' in data:
+        fixture = data['fixture']
+        if not isinstance(fixture, dict) or not isinstance(fixture.get('name'), str) or not isinstance(fixture.get('limitations'), list) or not all(isinstance(v, str) for v in fixture['limitations']):
+            raise ScenarioError('fixture requires name and a list of limitations')
 
 
 def _validate_options(step_id: str, step: dict[str, Any]) -> None:
