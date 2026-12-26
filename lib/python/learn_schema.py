@@ -1,0 +1,204 @@
+"""Validation and navigation for the narrow offline interactive scenario format."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+import yaml
+
+REGISTERED_CAPABILITIES = frozenset({'iam_evaluate'})
+SCHEMA_KEYS = {'schema_version', 'id', 'title', 'week', 'objective', 'prerequisites', 'mode',
+               'cost_policy', 'capabilities', 'variables', 'steps', 'completion', 'fixture'}
+VARIABLE_TYPES = {'string', 'integer', 'boolean', 'choice'}
+STEP_KEYS = {'kind', 'prompt', 'options', 'operation', 'next', 'variable', 'choices'}
+STEP_KINDS = {'choice', 'prediction', 'reflection', 'operation', 'evidence', 'transfer', 'end'}
+
+
+class ScenarioError(Exception):
+    pass
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    pass
+
+
+def _unique_mapping(loader: UniqueKeyLoader, node: yaml.MappingNode, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ScenarioError(f'duplicate YAML key {key!r}')
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
+def load_scenario(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding='utf-8')
+        data = yaml.load(text, Loader=UniqueKeyLoader)
+    except ScenarioError:
+        raise
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ScenarioError(f'cannot load scenario {path}: {exc}') from exc
+    validate_scenario(data)
+    return data
+
+
+def validate_scenario(data: Any) -> None:
+    if not isinstance(data, dict):
+        raise ScenarioError('scenario root must be a mapping')
+    unknown = set(data) - SCHEMA_KEYS
+    if unknown:
+        raise ScenarioError(f'unknown scenario keys: {sorted(unknown)}')
+    required = {'schema_version', 'id', 'title', 'week', 'objective', 'prerequisites', 'mode',
+                'cost_policy', 'capabilities', 'variables', 'steps', 'completion'}
+    missing = required - set(data)
+    if missing:
+        raise ScenarioError(f'missing required scenario keys: {sorted(missing)}')
+    if data['schema_version'] != 1:
+        raise ScenarioError('schema_version must be 1')
+    if not isinstance(data['id'], str) or not data['id']:
+        raise ScenarioError('id must be a non-empty string')
+    if data['mode'] not in ('offline', 'aws-read', 'hybrid'):
+        raise ScenarioError('mode must be offline, aws-read or hybrid')
+    if data['mode'] != 'offline':
+        raise ScenarioError('Phase 1 only permits mode: offline')
+    if not isinstance(data['week'], int) or data['week'] not in (1, 2):
+        raise ScenarioError('week must be 1 or 2')
+    if not isinstance(data['prerequisites'], list) or not all(isinstance(v, str) for v in data['prerequisites']):
+        raise ScenarioError('prerequisites must be a list of strings')
+    if not isinstance(data['capabilities'], list):
+        raise ScenarioError('capabilities must be a list')
+    unknown_caps = set(data['capabilities']) - REGISTERED_CAPABILITIES
+    if unknown_caps:
+        raise ScenarioError(f'unregistered capabilities: {sorted(unknown_caps)}')
+    if not isinstance(data['variables'], dict):
+        raise ScenarioError('variables must be a mapping')
+    for name, spec in data['variables'].items():
+        if not isinstance(name, str) or not isinstance(spec, dict):
+            raise ScenarioError('each variable must have a string name and typed specification')
+        if set(spec) - {'type', 'enum', 'minimum', 'maximum'}:
+            raise ScenarioError(f'variable {name!r} has unknown fields')
+        if spec.get('type') not in VARIABLE_TYPES:
+            raise ScenarioError(f'variable {name!r} has unsupported type')
+        if 'enum' in spec and (not isinstance(spec['enum'], list) or not spec['enum']):
+            raise ScenarioError(f'variable {name!r} enum must be a non-empty list')
+    steps = data['steps']
+    if not isinstance(steps, dict) or not steps:
+        raise ScenarioError('steps must be a non-empty mapping')
+    for step_id, step in steps.items():
+        if not isinstance(step_id, str) or not isinstance(step, dict):
+            raise ScenarioError('each step must have a string ID and mapping value')
+        unknown_step = set(step) - STEP_KEYS
+        if unknown_step:
+            raise ScenarioError(f'step {step_id!r} has unknown fields: {sorted(unknown_step)}')
+        kind = step.get('kind')
+        if kind not in STEP_KINDS:
+            raise ScenarioError(f'step {step_id!r} has unsupported kind {kind!r}')
+        if not isinstance(step.get('prompt'), str):
+            raise ScenarioError(f'step {step_id!r} requires a prompt')
+        if isinstance(step.get('operation'), str) and '$' in step['operation']:
+            raise ScenarioError(f'step {step_id!r} has unsafe operation interpolation')
+        if kind in ('choice', 'prediction', 'transfer'):
+            _validate_options(step_id, step)
+        if kind in ('operation', 'evidence'):
+            operation = step.get('operation')
+            if operation not in ('iam_evaluate', 'identity_match', 'boundary_match', 'iam_perturbation'):
+                raise ScenarioError(f'step {step_id!r} has unregistered operation {operation!r}')
+            if kind == 'evidence' and operation not in ('identity_match', 'boundary_match'):
+                raise ScenarioError(f'evidence step {step_id!r} has unsupported evidence operation')
+        if kind not in ('choice', 'prediction', 'transfer', 'end'):
+            if not isinstance(step.get('next'), str):
+                raise ScenarioError(f'step {step_id!r} requires next')
+        _reject_interpolation(step_id, step)
+    if 'observe_brief' not in steps:
+        raise ScenarioError("missing required start step 'observe_brief'")
+    if 'end' not in steps:
+        raise ScenarioError("missing required terminal step 'end'")
+    if steps['end'].get('kind') != 'end':
+        raise ScenarioError("step 'end' must use kind end")
+    _validate_targets(steps)
+    _validate_graph(steps)
+    if not isinstance(data.get('completion'), dict):
+        raise ScenarioError('completion must be a mapping')
+
+
+def _validate_options(step_id: str, step: dict[str, Any]) -> None:
+    options = step.get('options')
+    if not isinstance(options, list) or len(options) < 2:
+        raise ScenarioError(f'step {step_id!r} requires at least two fixed options')
+    ids = set()
+    for option in options:
+        if not isinstance(option, dict) or set(option) - {'id', 'label', 'next'}:
+            raise ScenarioError(f'step {step_id!r} has invalid option fields')
+        if set(option) != {'id', 'label', 'next'}:
+            raise ScenarioError(f'step {step_id!r} options require id, label and next')
+        if not isinstance(option['id'], str) or not isinstance(option['label'], str) or not isinstance(option['next'], str):
+            raise ScenarioError(f'step {step_id!r} option fields must be strings')
+        if option['id'] in ids:
+            raise ScenarioError(f'step {step_id!r} has duplicate option id {option['id']!r}')
+        ids.add(option['id'])
+
+
+def _reject_interpolation(step_id: str, value: Any) -> None:
+    if isinstance(value, str) and ('${' in value or '{{' in value or '$(' in value):
+        raise ScenarioError(f'step {step_id!r} contains unsafe variable interpolation')
+    if isinstance(value, dict):
+        for child in value.values():
+            _reject_interpolation(step_id, child)
+    if isinstance(value, list):
+        for child in value:
+            _reject_interpolation(step_id, child)
+
+
+def _validate_targets(steps: dict[str, Any]) -> None:
+    ids = set(steps)
+    for step_id, step in steps.items():
+        targets = []
+        if isinstance(step.get('next'), str):
+            targets.append(step['next'])
+        if 'options' in step:
+            targets.extend(option['next'] for option in step['options'])
+        for target in targets:
+            if target not in ids:
+                raise ScenarioError(f'step {step_id!r} has missing target {target!r}')
+
+
+def _validate_graph(steps: dict[str, Any]) -> None:
+    reachable = set()
+    stack = ['observe_brief']
+    while stack:
+        step_id = stack.pop()
+        if step_id in reachable:
+            continue
+        reachable.add(step_id)
+        step = steps[step_id]
+        if isinstance(step.get('next'), str):
+            stack.append(step['next'])
+        for option in step.get('options', []):
+            stack.append(option['next'])
+    required = {'predict_boundary', 'predict_identity', 'predict_resource', 'reflection',
+                'perturbation', 'transfer', 'end'}
+    missing = required - reachable
+    if missing:
+        raise ScenarioError(f'unreachable required steps: {sorted(missing)}')
+
+    path_counts = {}
+    def visit(step_id: str, active: set[str]) -> None:
+        if step_id in active:
+            raise ScenarioError(f'unbounded cycle detected at step {step_id!r}')
+        if step_id in path_counts:
+            return
+        path_counts[step_id] = 1
+        step = steps[step_id]
+        active = set(active)
+        active.add(step_id)
+        targets = []
+        if isinstance(step.get('next'), str):
+            targets.append(step['next'])
+        targets.extend(option['next'] for option in step.get('options', []))
+        for target in targets:
+            visit(target, active)
+    visit('observe_brief', set())

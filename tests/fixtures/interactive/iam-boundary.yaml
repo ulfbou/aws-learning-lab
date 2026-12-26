@@ -1,0 +1,173 @@
+schema_version: 1
+id: iam-boundary
+title: IAM Boundary - Deployment Role Denied
+week: 1
+objective: Determine which IAM or authorization layer explains a denied S3 PutObject request.
+prerequisites:
+  - iam-policy-evaluation
+mode: offline
+cost_policy: zero
+capabilities:
+  - iam_evaluate
+variables:
+  experiment:
+    type: string
+    enum:
+      - boundary-deny
+      - boundary-allow
+  evidence_choice:
+    type: string
+    enum:
+      - identity
+      - boundary
+      - simulator
+steps:
+  observe_brief:
+    kind: choice
+    prompt: "A deployment role is reported to allow s3:PutObject, but a request from a new role session is denied. Which model is the best first hypothesis?"
+    options:
+      - id: boundary
+        label: The permissions boundary or session limit is denying the request.
+        next: predict_boundary
+      - id: identity
+        label: The identity policy does not actually allow the request.
+        next: predict_identity
+      - id: resource
+        label: The bucket or resource policy is the direct denial source.
+        next: predict_resource
+  predict_boundary:
+    kind: prediction
+    prompt: Commit a boundary-focused prediction. What evidence would distinguish it from a missing identity allow?
+    options:
+      - id: boundary-explicit
+        label: An explicit boundary deny will explain the result.
+        next: select_evidence
+      - id: boundary-missing-allow
+        label: A boundary allow but a missing identity allow will explain it.
+        next: select_evidence
+  predict_identity:
+    kind: prediction
+    prompt: Commit an identity-policy prediction. Which observation would best test it?
+    options:
+      - id: identity-missing
+        label: The identity policies contain no matching Allow.
+        next: select_evidence
+      - id: identity-explicit-deny
+        label: The identity policy contains an explicit deny.
+        next: select_evidence
+  predict_resource:
+    kind: prediction
+    prompt: Commit a resource-policy prediction. What would make it the strongest explanation?
+    options:
+      - id: resource-explicit-deny
+        label: The bucket policy explicitly denies this principal.
+        next: select_evidence
+      - id: resource-wrong-arn
+        label: The bucket policy names a role ARN instead of the session ARN.
+        next: select_evidence
+  select_evidence:
+    kind: choice
+    prompt: Choose the first discriminating evidence path.
+    options:
+      - id: identity
+        label: Inspect the identity policy and matching statements.
+        next: evidence_identity
+      - id: boundary
+        label: Inspect the permissions boundary and its matching statements.
+        next: evidence_boundary
+      - id: simulator
+        label: Run the curated offline IAM evaluation model.
+        next: evidence_simulator
+  evidence_identity:
+    kind: evidence
+    operation: identity_match
+    prompt: Identity evidence
+    next: reflection
+  evidence_boundary:
+    kind: evidence
+    operation: boundary_match
+    prompt: Permissions boundary evidence
+    next: reflection
+  evidence_simulator:
+    kind: operation
+    operation: iam_evaluate
+    prompt: Curated IAM model result
+    next: reflection
+  reflection:
+    kind: reflection
+    prompt: Revise your hypothesis. State which evidence changed it and one result that would falsify your revised explanation.
+    next: perturbation
+  perturbation:
+    kind: operation
+    operation: iam_perturbation
+    prompt: "Controlled perturbation: remove the boundary and rerun the same request."
+    next: perturbation_reflection
+  perturbation_reflection:
+    kind: reflection
+    prompt: Explain what changed, what stayed unchanged, and what the perturbation does not prove.
+    next: transfer
+  transfer:
+    kind: transfer
+    prompt: "Transfer case: role assumption succeeds, but PutObject is denied. Select the next observation rather than guessing a cause."
+    options:
+      - id: simulate-request
+        label: Inspect a specific identity-boundary-resource evaluation for the exact request.
+        next: transfer_reflection
+      - id: inspect-trust
+        label: Inspect role trust and confirm the assumed role is the caller. This tests assumption, not S3 authorization.
+        next: transfer_reflection
+      - id: inspect-bucket-policy
+        label: Inspect the bucket policy and exact principal/resource/conditions.
+        next: transfer_reflection
+  transfer_reflection:
+    kind: reflection
+    prompt: Explain the discriminating value of that observation and name one limitation of this offline transfer case.
+    next: end
+  end:
+    kind: end
+    prompt: Review the investigation record before completion.
+completion:
+  report_title: IAM boundary investigation complete
+  summary: This was an offline fixture-based investigation. Completion does not establish live AWS authorization.
+fixture:
+  name: curated-iam-boundary
+  limitations:
+    - The model is documented-behavior simulation, not AWS observation.
+    - Conditions, cross-account details and several policy element types are not modeled.
+    - A simulation result does not prove live role, bucket or account authorization.
+  iam:
+    policies:
+      s3-deploy:
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::team-artifacts/*
+      deployment-boundary:
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::team-artifacts/*
+          - Effect: Deny
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::team-artifacts/private/*
+      boundary-removed:
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::team-artifacts/*
+    principals:
+      deploy-role:
+        type: role-session
+        arn: arn:aws:sts::111122223333:assumed-role/deploy/app-session
+        role_arn: arn:aws:iam::111122223333:role/deploy
+        identity:
+          - s3-deploy
+        boundary: deployment-boundary
+    experiments:
+      - id: boundary-deny
+        question: Is the private-object PutObject request allowed by the deployment role fixture?
+        principal: deploy-role
+        action: s3:PutObject
+        resource: arn:aws:s3:::team-artifacts/private/report.txt
+        expect: explicitDeny
+        why: The boundary explicitly denies the private key prefix.

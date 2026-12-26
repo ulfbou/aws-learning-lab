@@ -1,0 +1,436 @@
+"""Phase 2 code-owned, allowlisted AWS CLI adapters.
+
+This module performs no AWS call unless a caller explicitly enables live mode
+and supplies an executor. Phase 2 tests inject a mocked executor; no live mode
+is used by the interactive CLI.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import os
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable
+
+ALLOWED_OPERATIONS = frozenset({
+    'sts.get_caller_identity',
+    'ec2.describe_vpcs',
+    'ec2.describe_subnets',
+    'ec2.describe_route_tables',
+    'ec2.describe_security_groups',
+    'ec2.describe_network_acls',
+    'ec2.describe_vpc_endpoints',
+    'iam.get_role',
+    'iam.list_attached_role_policies',
+    'iam.get_policy_version',
+    'iam.get_role_policy',
+    'iam.simulate_principal',
+    'iam.simulate_custom',
+})
+
+ROLE_NAME = re.compile(r'^[A-Za-z0-9+=,.@_-]{1,64}$')
+POLICY_NAME = re.compile(r'^[A-Za-z0-9+=,.@_-]{1,128}$')
+ARN = re.compile(r'^arn:[a-z0-9-]+:[a-z0-9-]*:[^:\s]*:[^\s]+$')
+REGION = re.compile(r'^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$')
+PROFILE = re.compile(r'^(?!-)[A-Za-z0-9_.@-]{1,64}$')
+
+
+class AwsAdapterError(Exception):
+    pass
+
+
+@dataclass
+class CommandEvidence:
+    operation: str
+    argv: list[str]
+    stdout: str
+    stderr: str
+    exit_code: int | None
+    timeout: bool
+    error_class: str | None
+    started_at: str
+    ended_at: str
+    stdout_sha256: str
+    stderr_sha256: str
+    provenance: str
+    account_fingerprint: str | None = None
+    region: str | None = None
+    limitations: list[str] = field(default_factory=list)
+    raw_stdout: str | None = field(default=None, repr=False)
+
+
+@dataclass
+class AdapterResult:
+    preflight: CommandEvidence
+    operation: CommandEvidence | None
+    allowed_live: bool
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def _validate_profile(profile: str | None) -> list[str]:
+    if profile is None:
+        return []
+    if not isinstance(profile, str) or not PROFILE.fullmatch(profile):
+        raise AwsAdapterError('invalid AWS profile')
+    return ['--profile', profile]
+
+
+def _validate_region(region: str | None) -> list[str]:
+    if region is None:
+        return []
+    if not isinstance(region, str) or not REGION.fullmatch(region):
+        raise AwsAdapterError('invalid AWS Region')
+    return ['--region', region]
+
+
+def _validate_role(role: Any) -> str:
+    if not isinstance(role, str) or not ROLE_NAME.fullmatch(role):
+        raise AwsAdapterError('invalid IAM role name')
+    return role
+
+
+def _validate_policy_name(name: Any) -> str:
+    if not isinstance(name, str) or not POLICY_NAME.fullmatch(name):
+        raise AwsAdapterError('invalid IAM policy name')
+    return name
+
+
+def _validate_arn(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not ARN.fullmatch(value):
+        raise AwsAdapterError(f'invalid {label}')
+    if len(value) > 2048:
+        raise AwsAdapterError(f'{label} is too long')
+    return value
+
+
+def _validate_action_names(values: Any) -> list[str]:
+    if not isinstance(values, list) or not values or len(values) > 20:
+        raise AwsAdapterError('action_names must be a non-empty list of at most 20 actions')
+    result = []
+    for value in values:
+        if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9]+:[A-Za-z0-9*]+', value):
+            raise AwsAdapterError('invalid IAM action name')
+        result.append(value)
+    return result
+
+
+def _validate_resource_arns(values: Any) -> list[str]:
+    if not isinstance(values, list) or not values or len(values) > 20:
+        raise AwsAdapterError('resource_arns must be a non-empty list of at most 20 ARNs')
+    return [_validate_arn(value, 'resource ARN') for value in values]
+
+
+def redact(text: str) -> tuple[str, bool]:
+    patterns = (
+        r'(?i)(aws_access_key_id|aws_secret_access_key|aws_session_token|accessKeyId|secretAccessKey|sessionToken)\s*[:=]\s*["\']?[^\s,"\']+',
+        r'(?i)["\']?(Account|UserId|Arn)["\']?\s*:\s*["\'][^"\']+["\']',
+        r'(?i)["\']?Account["\']?\s*[:=]\s*["\']?[0-9]{12}["\']?',
+        r'arn:[a-z0-9-]+:[a-z0-9-]*:[^:\s]*:[^\s"\']+',
+        r'AKIA[0-9A-Z]{16}',
+    )
+    changed = False
+    result = text
+    for pattern in patterns:
+        updated = re.sub(pattern, '<redacted>', result)
+        changed = changed or updated != result
+        result = updated
+    return result, changed
+
+
+def fixed_argv(operation: str, parameters: dict[str, Any], profile: str | None,
+               region: str | None) -> list[str]:
+    if operation not in ALLOWED_OPERATIONS:
+        raise AwsAdapterError(f'operation is not allowlisted: {operation}')
+    argv = ['aws']
+    profile_args = _validate_profile(profile)
+    region_args = _validate_region(region)
+    common_output = ['--output', 'json']
+
+    if operation == 'sts.get_caller_identity':
+        return argv + ['sts', 'get-caller-identity'] + profile_args + region_args + common_output
+    if operation.startswith('ec2.'):
+        action = operation.split('.', 1)[1].replace('_', '-')
+        argv += ['ec2', action]
+        vpc_id = parameters.get('vpc_id')
+        if vpc_id is not None:
+            if not isinstance(vpc_id, str) or not re.fullmatch(r'vpc-[0-9a-f]{8,17}', vpc_id):
+                raise AwsAdapterError('invalid VPC ID')
+            argv += ['--filters', f'Name=vpc-id,Values={vpc_id}']
+        return argv + profile_args + region_args + common_output
+    if operation == 'iam.get_role':
+        return argv + ['iam', 'get-role', '--role-name', _validate_role(parameters['role_name'])] + profile_args + region_args + common_output
+    if operation == 'iam.list_attached_role_policies':
+        return argv + ['iam', 'list-attached-role-policies', '--role-name', _validate_role(parameters['role_name'])] + profile_args + region_args + common_output
+    if operation == 'iam.get_policy_version':
+        arn = _validate_arn(parameters['policy_arn'], 'policy ARN')
+        version = parameters['version_id']
+        if not isinstance(version, str) or not re.fullmatch(r'v[1-9][0-9]*', version):
+            raise AwsAdapterError('invalid policy version ID')
+        return argv + ['iam', 'get-policy-version', '--policy-arn', arn, '--version-id', version] + profile_args + region_args + common_output
+    if operation == 'iam.get_role_policy':
+        return argv + ['iam', 'get-role-policy', '--role-name', _validate_role(parameters['role_name']),
+                       '--policy-name', _validate_policy_name(parameters['policy_name'])] + profile_args + region_args + common_output
+    if operation in ('iam.simulate_principal', 'iam.simulate_custom'):
+        actions = _validate_action_names(parameters['action_names'])
+        resources = _validate_resource_arns(parameters['resource_arns'])
+        argv += ['iam', 'simulate-principal-policy' if operation == 'iam.simulate_principal' else 'simulate-custom-policy']
+        if operation == 'iam.simulate_principal':
+            caller = _validate_arn(parameters['policy_source_arn'], 'policy source ARN')
+            argv += ['--policy-source-arn', caller]
+        else:
+            caller = _validate_arn(parameters['caller_arn'], 'caller ARN')
+            policy = parameters['policy_document']
+            if not isinstance(policy, dict):
+                raise AwsAdapterError('policy_document must be a mapping')
+            encoded = json.dumps(policy, sort_keys=True, separators=(',', ':'))
+            if len(encoded) > 10000:
+                raise AwsAdapterError('policy_document is too large')
+            argv += ['--policy-input-list', encoded, '--caller-arn', caller]
+        argv += ['--action-names', *actions, '--resource-arns', *resources]
+        return argv + profile_args + region_args + common_output
+    raise AwsAdapterError(f'operation has no fixed argv builder: {operation}')
+
+
+def validate_sts_identity(stdout: str, expected_account_id: str) -> tuple[str, str]:
+    if not re.fullmatch(r'[0-9]{12}', expected_account_id):
+        raise AwsAdapterError('expected_account_id must be a 12-digit AWS account ID')
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise AwsAdapterError('STS response is not valid JSON') from exc
+    if not isinstance(document, dict):
+        raise AwsAdapterError('STS response must be a JSON object')
+    required = {'Account', 'Arn', 'UserId'}
+    missing = required - set(document)
+    if missing:
+        raise AwsAdapterError(f'STS response is incomplete; missing: {sorted(missing)}')
+    account = document['Account']
+    arn = document['Arn']
+    user_id = document['UserId']
+    if not isinstance(account, str) or not re.fullmatch(r'[0-9]{12}', account):
+        raise AwsAdapterError('STS response has an invalid Account')
+    if account != expected_account_id:
+        raise AwsAdapterError('STS response account does not match the explicitly authorized account')
+    if not isinstance(user_id, str) or not user_id or len(user_id) > 256:
+        raise AwsAdapterError('STS response has an invalid UserId')
+    if not isinstance(arn, str) or not ARN.fullmatch(arn):
+        raise AwsAdapterError('STS response has an invalid Arn')
+    if f':{account}:' not in arn:
+        raise AwsAdapterError('STS Arn does not match the STS account')
+    if 'Credentials' in document or 'AccessKeyId' in document or 'SecretAccessKey' in document:
+        raise AwsAdapterError('STS response contains prohibited credential fields')
+    return account, arn
+
+
+def sanitized_argv(argv: list[str]) -> list[str]:
+    sensitive_options = {'--profile', '--role-name', '--policy-name', '--policy-arn', '--version-id',
+                         '--policy-source-arn', '--caller-arn', '--resource-arns', '--action-names',
+                         '--policy-input-list'}
+    result = []
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        if value in sensitive_options:
+            result.append(value)
+            if index + 1 < len(argv):
+                if value in ('--resource-arns', '--action-names'):
+                    index += 1
+                    values = []
+                    while index < len(argv) and not argv[index].startswith('--'):
+                        values.append('<redacted-list>')
+                        index += 1
+                    result.extend(sorted(set(values), key=str))
+                    continue
+                result.append('<redacted>')
+                index += 2
+                continue
+        else:
+            redacted, changed = redact(value)
+            result.append('<redacted>' if changed else value)
+        index += 1
+    return result
+
+
+def account_fingerprint(stdout: str) -> str | None:
+    try:
+        document = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    account = document.get('Account')
+    if not isinstance(account, str) or not re.fullmatch(r'[0-9]{12}', account):
+        return None
+    return hashlib.sha256(account.encode('utf-8')).hexdigest()
+
+
+def validate_target_parameters(operation: str, parameters: dict[str, Any]) -> None:
+    if not isinstance(parameters, dict):
+        raise AwsAdapterError('target parameters must be a mapping')
+    fixed_argv(operation, parameters, None, None)
+
+
+def _run_command(argv: list[str], executor: Callable[..., Any], timeout: int) -> CommandEvidence:
+    started = utc_now()
+    try:
+        completed = executor(argv, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
+        stdout = completed.stdout if isinstance(completed.stdout, str) else ''
+        stderr = completed.stderr if isinstance(completed.stderr, str) else ''
+        exit_code = completed.returncode
+        timeout_error = False
+        error_class = None
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout.decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+        stderr = exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else (exc.stderr or '')
+        exit_code = None
+        timeout_error = True
+        error_class = 'timeout'
+    except (OSError, subprocess.SubprocessError) as exc:
+        stdout = ''
+        stderr = str(exc)
+        exit_code = None
+        timeout_error = False
+        error_class = exc.__class__.__name__
+
+    raw_stdout_for_fingerprint = stdout
+    stdout, stdout_redacted = redact(stdout)
+    stderr, stderr_redacted = redact(stderr)
+    ended = utc_now()
+    stdout_bytes = stdout.encode('utf-8')
+    stderr_bytes = stderr.encode('utf-8')
+    return CommandEvidence(
+        operation='', argv=sanitized_argv(argv), stdout=stdout, stderr=stderr, exit_code=exit_code,
+        timeout=timeout_error, error_class=error_class, started_at=started, ended_at=ended,
+        stdout_sha256=hashlib.sha256(stdout_bytes).hexdigest(),
+        stderr_sha256=hashlib.sha256(stderr_bytes).hexdigest(),
+        raw_stdout=raw_stdout_for_fingerprint,
+        provenance='aws_observed',
+        account_fingerprint=account_fingerprint(raw_stdout_for_fingerprint) if argv[1:3] == ['sts', 'get-caller-identity'] else None,
+        limitations=['AWS evidence is unavailable unless an authorized live run is separately enabled.'],
+    )
+
+
+def execute(operation: str, parameters: dict[str, Any], profile: str | None,
+            region: str | None, *, executor: Callable[..., Any] | None = None,
+            allow_live: bool = False, expected_account_id: str | None = None,
+            timeout: int = 30) -> AdapterResult:
+    if allow_live is not True:
+        raise AwsAdapterError('live AWS execution is prohibited when allow_live=False')
+    if executor is None:
+        raise AwsAdapterError('AWS execution requires an explicit executor')
+    if not isinstance(expected_account_id, str) or not re.fullmatch(r'[0-9]{12}', expected_account_id):
+        raise AwsAdapterError('expected_account_id is required and must be a 12-digit AWS account ID')
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 300:
+        raise AwsAdapterError('timeout must be an integer from 1 to 300 seconds')
+    if operation not in ALLOWED_OPERATIONS:
+        raise AwsAdapterError(f'operation is not allowlisted: {operation}')
+
+    validate_target_parameters(operation, parameters)
+    preflight_argv = fixed_argv('sts.get_caller_identity', {}, profile, region)
+    preflight = _run_command(preflight_argv, executor, timeout)
+    preflight.operation = 'sts.get_caller_identity'
+    preflight.region = region
+
+    if preflight.exit_code != 0:
+        preflight.limitations = ['Identity preflight failed; target operation was not invoked.',
+                                 'An AWS error proves only that the attempted STS call returned that error.']
+        return AdapterResult(preflight=preflight, operation=None, allowed_live=True)
+
+    try:
+        account, arn = validate_sts_identity(preflight.raw_stdout or '', expected_account_id)
+    except AwsAdapterError as exc:
+        preflight.limitations = ['STS identity validation failed; target operation was not invoked.', str(exc)]
+        preflight.error_class = 'STSIdentityValidationError'
+        return AdapterResult(preflight=preflight, operation=None, allowed_live=True)
+
+    preflight.account_fingerprint = hashlib.sha256(account.encode('utf-8')).hexdigest()
+    preflight.limitations = ['Identity preflight completed against the explicitly authorized account.',
+                             'STS identity evidence does not authorize the target API operation.']
+
+    operation_argv = fixed_argv(operation, parameters, profile, region)
+    operation_evidence = _run_command(operation_argv, executor, timeout)
+    operation_evidence.operation = operation
+    operation_evidence.account_fingerprint = preflight.account_fingerprint
+    operation_evidence.region = region
+    operation_evidence.provenance = 'aws_observed'
+    operation_evidence.limitations = ['An AWS error proves only that the attempted API call returned that error.',
+                                      'AWS observation does not prove architectural packet or authorization behavior.']
+    preflight.provenance = 'aws_observed'
+    return AdapterResult(preflight=preflight, operation=operation_evidence, allowed_live=True)
+
+
+def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | None,
+                   region: str | None, *, executor: Callable[..., Any], expected_account_id: str,
+                   timeout: int = 30) -> AdapterResult:
+    """Run an injected mock only; never a real AWS executor. It is not live mode."""
+    if executor is None:
+        raise AwsAdapterError('mocked execution requires an explicit executor')
+    validate_target_parameters(operation, parameters)
+    preflight_argv = fixed_argv('sts.get_caller_identity', {}, profile, region)
+    preflight = _run_command(preflight_argv, executor, timeout)
+    preflight.operation = 'sts.get_caller_identity'
+    preflight.region = region
+    if preflight.exit_code != 0:
+        preflight.limitations = ['Mocked STS preflight failed; target operation was not invoked.']
+        return AdapterResult(preflight=preflight, operation=None, allowed_live=False)
+    try:
+        account, _ = validate_sts_identity(preflight.raw_stdout or '', expected_account_id)
+    except AwsAdapterError as exc:
+        preflight.error_class = 'STSIdentityValidationError'
+        preflight.limitations = ['Mocked STS identity validation failed; target operation was not invoked.', str(exc)]
+        return AdapterResult(preflight=preflight, operation=None, allowed_live=False)
+
+    preflight.account_fingerprint = hashlib.sha256(account.encode('utf-8')).hexdigest()
+    preflight.provenance = 'aws_simulated'
+    preflight.limitations = ['Mocked STS preflight only; no live AWS identity was observed.']
+    operation_argv = fixed_argv(operation, parameters, profile, region)
+    operation_evidence = _run_command(operation_argv, executor, timeout)
+    operation_evidence.operation = operation
+    operation_evidence.account_fingerprint = preflight.account_fingerprint
+    operation_evidence.region = region
+    operation_evidence.provenance = 'aws_simulated'
+    operation_evidence.limitations = ['Mocked AWS response only; not a live AWS observation.',
+                                      'An AWS error proves only that the attempted API call returned that error.',
+                                      'No architectural or authorization conclusion is proved.']
+    return AdapterResult(preflight=preflight, operation=operation_evidence, allowed_live=False)
+
+
+def save_evidence(directory: Path, event_id: str, evidence: CommandEvidence) -> list[str]:
+    evidence_dir = directory / 'evidence'
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    stdout, stdout_changed = redact(evidence.stdout)
+    stderr, stderr_changed = redact(evidence.stderr)
+    prefix = f'{event_id}.{evidence.operation}'
+    stdout_path = evidence_dir / f'{prefix}.stdout.txt'
+    stderr_path = evidence_dir / f'{prefix}.stderr.txt'
+    meta_path = evidence_dir / f'{prefix}.meta.json'
+    stdout_path.write_text(stdout, encoding='utf-8')
+    stderr_path.write_text(stderr, encoding='utf-8')
+    meta = {
+        'event_id': event_id,
+        'operation': evidence.operation,
+        'argv': sanitized_argv(evidence.argv),
+        'started_at': evidence.started_at,
+        'ended_at': evidence.ended_at,
+        'exit_code': evidence.exit_code,
+        'timeout': evidence.timeout,
+        'error_class': evidence.error_class,
+        'stdout_sha256': hashlib.sha256(stdout.encode('utf-8')).hexdigest(),
+        'stderr_sha256': hashlib.sha256(stderr.encode('utf-8')).hexdigest(),
+        'account_fingerprint': evidence.account_fingerprint,
+        'region': evidence.region,
+        'provenance': evidence.provenance,
+        'limitations': evidence.limitations,
+        'redacted': stdout_changed or stderr_changed,
+    }
+    temporary = meta_path.with_name(meta_path.name + '.tmp')
+    temporary.write_text(json.dumps(meta, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+    os.replace(temporary, meta_path)
+    return [str(stdout_path.relative_to(directory)).replace('\\', '/'),
+            str(stderr_path.relative_to(directory)).replace('\\', '/'),
+            str(meta_path.relative_to(directory)).replace('\\', '/')]

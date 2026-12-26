@@ -20,6 +20,6 @@ All three run from Git Bash or PowerShell. Discovery and validation are offline.
 - `bin/validate-labs`: check `labs/**/lab.yaml` against the schema and the README and safety contracts.
 - `bin/run-labs`: preview, and with an explicit `--run`, execute labs that ship `scripts/run.sh`. It uses its own metadata parser, which can differ from `bin/labs` for unusual YAML.
 
-Read [ROADMAP.md](ROADMAP.md) for sequencing and [CONVENTIONS.md](CONVENTIONS.md) for safety and evidence rules. The historical IAM exercise workspace is separate from this repository. No AWS credentials, raw execution evidence or local account configuration should be committed.
+Read [ROADMAP.md](ROADMAP.md) for sequencing and [CONVENTIONS.md](CONVENTIONS.md) for safety and evidence rules. The historical IAM exercise workspace is separate from this repository. Project reports live in `$(git rev-parse --show-toplevel)/.dx/labs/reports/`; runtime evidence and learner sessions remain outside tracked repository content under `$COLLAB_DOWNLOAD/labs/` or `../.dx/labs/` beside the repository. Raw evidence and session artifacts must not be committed. No AWS credentials, raw execution evidence or local account configuration should be committed.
 
 **Status:** Scaffold with a metadata schema, an offline validator, offline discovery (`bin/labs`), a batch runner for scripted labs (`bin/run-labs`), and draft investigations. No configure capability is implemented.
