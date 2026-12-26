@@ -264,6 +264,18 @@ def test_mocked_result_persists_in_learner_session(tmp_path, monkeypatch):
     assert any(e['type'] == 'evidence_viewed' for e in events)
 
 
+def test_bounded_executor_timeout_and_cancellation_cleanup():
+    executor = aws_adapters.bounded_subprocess_executor(1024)
+    with pytest.raises(subprocess.TimeoutExpired):
+        executor([sys.executable, '-c', 'import time; time.sleep(2)'], timeout=0.05)
+
+    cancel = __import__('threading').Event()
+    cancel.set()
+    executor = aws_adapters.bounded_subprocess_executor(1024, cancel)
+    with pytest.raises(subprocess.TimeoutExpired):
+        executor([sys.executable, '-c', 'import time; time.sleep(2)'], timeout=5)
+
+
 def test_allowlist_is_separate_from_documented_cost_assurance(monkeypatch):
     assert 'iam.get_role' in aws_adapters.ALLOWED_OPERATIONS
     monkeypatch.delitem(aws_adapters.OPERATION_COST_ASSURANCE, 'iam.get_role')
@@ -297,6 +309,30 @@ def test_operation_persistence_does_not_include_raw_sensitive_output(tmp_path):
     assert stderr == 'AccessDenied\n'
     assert 'synth-secret' not in stderr
     assert '111122223333' not in stderr
+
+
+def test_arbitrary_executor_is_rejected_in_live_execution():
+    def injected(argv, **kwargs):
+        raise AssertionError('arbitrary executor must not run')
+    with pytest.raises(aws_adapters.AwsAdapterError, match='bounded shell=False'):
+        aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+                             executor=injected, allow_live=True,
+                             expected_account_id='111122223333', cost_authorized=True)
+
+
+def test_allowlist_and_cost_assurance_are_independent(monkeypatch):
+    assert 'iam.get_role' in aws_adapters.ALLOWED_OPERATIONS
+    assurance = aws_adapters.operation_cost_assurance('iam.get_role')
+    assert assurance['status'] == 'documented_spec'
+    assert '.dx/implementation-specification.md' in assurance['source']
+    monkeypatch.delitem(aws_adapters.OPERATION_COST_ASSURANCE, 'iam.get_role')
+    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
+        aws_adapters.operation_cost_assurance('iam.get_role')
+
+
+def test_scp_error_is_classified_before_access_denied():
+    assert aws_adapters.classify_aws_error(
+        'AccessDenied: explicit deny from service control policy', 254, None) == 'SCPOrOrganizationRestriction'
 
 
 def test_no_executor_or_live_fallback():

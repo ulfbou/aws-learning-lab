@@ -131,13 +131,33 @@ def replay_events(directory: Path) -> list[dict[str, Any]]:
             continue
         events.append(event)
     if corrupted:
-        trailing = last_record_line in (item[0] for item in corrupted)
-        quarantine_name = 'events.truncated.jsonl' if trailing else 'events.interior-corrupted.jsonl'
-        quarantine = directory / quarantine_name
-        with quarantine.open('a', encoding='utf-8', newline='\n') as handle:
-            for line_number, raw in corrupted:
-                handle.write(json.dumps({'line_number': line_number, 'raw': raw}, sort_keys=True) + '\n')
-        if trailing:
+        trailing_records = [(line_number, raw) for line_number, raw in corrupted if line_number == last_record_line]
+        interior_records = [(line_number, raw) for line_number, raw in corrupted if line_number != last_record_line]
+
+        def append_quarantine(filename: str, records: list[tuple[int, str]]) -> None:
+            quarantine = directory / filename
+            existing = set()
+            if quarantine.exists():
+                for existing_raw in quarantine.read_text(encoding='utf-8').splitlines():
+                    if existing_raw:
+                        try:
+                            existing.add(json.dumps(json.loads(existing_raw), sort_keys=True, separators=(',', ':')))
+                        except json.JSONDecodeError:
+                            existing.add(existing_raw)
+            with quarantine.open('a', encoding='utf-8', newline='\n') as handle:
+                for line_number, raw in records:
+                    record = json.dumps({'line_number': line_number, 'raw': raw}, sort_keys=True, separators=(',', ':'))
+                    if record not in existing:
+                        handle.write(record + '\n')
+                        existing.add(record)
+
+        if interior_records:
+            append_quarantine('events.interior-corrupted.jsonl', interior_records)
+        if trailing_records:
+            append_quarantine('events.truncated.jsonl', trailing_records)
+        if interior_records and trailing_records:
+            raise SessionError('corrupted interior and trailing event records preserved in separate quarantine files')
+        if trailing_records:
             raise SessionError('corrupted trailing event record detected and preserved in events.truncated.jsonl')
         raise SessionError('corrupted interior event record detected and preserved in events.interior-corrupted.jsonl')
     expected = 1
@@ -245,42 +265,75 @@ def redact(text: str) -> tuple[str, bool]:
     return redacted, changed
 
 
+def record_aws_operation_request(directory: Path, session: dict[str, Any], step: str,
+                                 operation: str, argv: list[str]) -> dict[str, Any] | None:
+    events = replay_events(directory)
+    key = (step, operation)
+    for event in events:
+        payload = event.get('payload', {})
+        if event.get('type') == 'operation_requested' and (event.get('step'), payload.get('operation')) == key:
+            return event
+    return append_event(directory, session, 'operation_requested', step,
+                        {'operation': operation,
+                         'argv': argv,
+                         'profile': session.get('selected_profile'),
+                         'region': session.get('selected_region'),
+                         'uncertain_outcome': False},
+                        'aws_simulated' if session.get('offline') else 'aws_observed')
+
+
+def record_aws_operation_completion(directory: Path, session: dict[str, Any], step: str,
+                                    evidence: Any) -> dict[str, Any] | None:
+    events = replay_events(directory)
+    key = (step, evidence.operation)
+    for event in events:
+        payload = event.get('payload', {})
+        if event.get('type') == 'operation_completed' and (event.get('step'), payload.get('operation')) == key:
+            return event
+    if evidence.timeout:
+        append_event(directory, session, 'session_paused', step,
+                     {'reason': 'uncertain_external_operation', 'operation': evidence.operation,
+                      'uncertain_outcome': True},
+                     'aws_simulated' if session.get('offline') else 'aws_observed')
+        return None
+    event_id = str(uuid.uuid4())
+    refs = save_adapter_evidence(directory, event_id, evidence)
+    return append_event(directory, session, 'operation_completed', step,
+                        {'operation': evidence.operation,
+                         'exit_code': evidence.exit_code,
+                         'error_class': evidence.error_class,
+                         'outcome': 'completed',
+                         'uncertain_outcome': False},
+                        'aws_simulated' if session.get('offline') else 'aws_observed', refs)
+
+
 def record_aws_adapter_result(directory: Path, session: dict[str, Any], step: str,
                              result: Any) -> list[dict[str, Any]]:
-    """Persist preflight and target AWS evidence and a replayable event sequence."""
-    import aws_adapters
+    """Persist a completed adapter result without repeating an existing external request."""
     recorded = []
-    preflight_refs = save_adapter_evidence(directory, str(uuid.uuid4()), result.preflight)
-    recorded.append(append_event(directory, session, 'operation_requested', step,
-                                {'operation': result.preflight.operation,
-                                 'profile': session.get('selected_profile'),
-                                 'region': session.get('selected_region'),
-                                 'mocked': not result.allowed_live},
-                                'aws_simulated' if not result.allowed_live else 'aws_observed', preflight_refs))
-    recorded.append(append_event(directory, session, 'operation_completed', step,
-                                {'operation': result.preflight.operation,
-                                 'exit_code': result.preflight.exit_code,
-                                 'error_class': result.preflight.error_class,
-                                 'account_fingerprint': result.preflight.account_fingerprint},
-                                'aws_simulated' if not result.allowed_live else 'aws_observed', preflight_refs))
+    request = record_aws_operation_request(directory, session, step,
+                                           result.preflight.operation,
+                                           result.preflight.argv)
+    if request:
+        recorded.append(request)
+    completed = record_aws_operation_completion(directory, session, step, result.preflight)
+    if completed:
+        recorded.append(completed)
     if result.operation is not None:
-        target_refs = save_adapter_evidence(directory, str(uuid.uuid4()), result.operation)
-        recorded.append(append_event(directory, session, 'operation_requested', step,
-                                    {'operation': result.operation.operation,
-                                     'profile': session.get('selected_profile'),
-                                     'region': session.get('selected_region'),
-                                     'mocked': not result.allowed_live},
-                                    'aws_simulated' if not result.allowed_live else 'aws_observed', target_refs))
-        recorded.append(append_event(directory, session, 'operation_completed', step,
-                                    {'operation': result.operation.operation,
-                                     'exit_code': result.operation.exit_code,
-                                     'error_class': result.operation.error_class,
-                                     'account_fingerprint': result.operation.account_fingerprint},
-                                    'aws_simulated' if not result.allowed_live else 'aws_observed', target_refs))
-        recorded.append(append_event(directory, session, 'evidence_viewed', step,
-                                    {'operation': result.operation.operation,
-                                     'recovered': False},
-                                    'aws_simulated' if not result.allowed_live else 'aws_observed', target_refs))
+        target_request = record_aws_operation_request(directory, session, step,
+                                                      result.operation.operation,
+                                                      result.operation.argv)
+        if target_request:
+            recorded.append(target_request)
+        target_completed = record_aws_operation_completion(directory, session, step, result.operation)
+        if target_completed:
+            recorded.append(target_completed)
+            if target_completed.get('evidence_refs'):
+                recorded.append(append_event(directory, session, 'evidence_viewed', step,
+                                             {'operation': result.operation.operation,
+                                              'recovered': False},
+                                             'aws_simulated' if not result.allowed_live else 'aws_observed',
+                                             target_completed['evidence_refs']))
     return recorded
 
 

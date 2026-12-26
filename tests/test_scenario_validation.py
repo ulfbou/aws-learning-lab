@@ -23,6 +23,20 @@ def learn(*args, env=None, input_text=None):
     return run_tool('labs', 'learn', *map(str, args), env=env, cwd=REPO_ROOT)
 
 
+def test_shared_aliases_are_accepted_but_recursive_aliases_are_rejected():
+    shared = {'prompt': 'safe shared value'}
+    container = {'first': shared, 'second': shared}
+    learn_schema._reject_interpolation('observe_brief', container)
+
+    recursive = []
+    recursive.append(recursive)
+    with pytest.raises(learn_schema.ScenarioError, match='recursive structure'):
+        learn_schema._reject_interpolation('observe_brief', recursive)
+
+    with pytest.raises(learn_schema.ScenarioError, match='unsafe variable interpolation'):
+        learn_schema._reject_interpolation('observe_brief', '${unsafe}')
+
+
 def test_malformed_yaml_and_schema_shapes_raise_actionable_scenario_errors(tmp_path):
     malformed = tmp_path / 'malformed.yaml'
     malformed.write_text('steps: [unterminated', encoding='utf-8')

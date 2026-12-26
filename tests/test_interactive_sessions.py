@@ -47,6 +47,18 @@ def test_session_identifier_cannot_escape_external_workspace(tmp_path, monkeypat
         learn_session.resolve_session(root, '..')
 
 
+def test_trailing_corruption_quarantine_is_idempotent(tmp_path):
+    directory = tmp_path / 'session'
+    directory.mkdir()
+    (directory / 'session.json').write_text('{}', encoding='utf-8')
+    (directory / 'events.jsonl').write_text(json.dumps({'sequence': 1, 'type': 'session_started', 'payload': {}}) + '\n{trailing', encoding='utf-8')
+    for _ in range(2):
+        with pytest.raises(learn_session.SessionError, match='trailing.*events.truncated.jsonl'):
+            learn_session.load_session(directory)
+    lines = (directory / 'events.truncated.jsonl').read_text(encoding='utf-8').splitlines()
+    assert len(lines) == 1
+
+
 def test_trailing_corruption_is_quarantined_separately(tmp_path):
     directory = tmp_path / 'session'
     directory.mkdir()
@@ -67,6 +79,28 @@ def test_interior_corruption_is_quarantined_separately(tmp_path):
         learn_session.load_session(directory)
     assert (directory / 'events.interior-corrupted.jsonl').is_file()
     assert not (directory / 'events.truncated.jsonl').exists()
+
+
+def test_aws_request_completion_and_uncertain_timeout_event_order(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    session, directory = learn_session.create_session(
+        REPO_ROOT, 'iam-boundary', learn_cli.fixture_scenario_path(REPO_ROOT),
+        'lab-profile', 'eu-north-1', True)
+    requests = []
+    completions = []
+    evidence = aws_adapters.CommandEvidence(
+        operation='iam.get_role', argv=['aws', 'iam', 'get-role'],
+        stdout='', stderr='timed out', exit_code=None, timeout=True,
+        error_class='timeout', started_at='2026-01-01T00:00:00Z', ended_at='2026-01-01T00:00:01Z',
+        stdout_sha256='unused', stderr_sha256='unused', provenance='aws_simulated')
+    requests.append(learn_session.record_aws_operation_request(directory, session, 'aws_evidence', 'iam.get_role', evidence.argv))
+    completed = learn_session.record_aws_operation_completion(directory, session, 'aws_evidence', evidence)
+    completions.append(completed)
+    _, events = learn_session.load_session(directory)
+    assert requests[0]['type'] == 'operation_requested'
+    assert completions == [None]
+    assert not any(e['type'] == 'operation_completed' for e in events)
+    assert any(e['payload'].get('uncertain_outcome') is True for e in events)
 
 
 def test_report_reconstructs_prediction_revision_evidence_and_transfer(tmp_path):
@@ -187,23 +221,17 @@ def test_invalid_parameter_sets_fail_before_preflight(operation, parameters):
     assert called == []
 
 
-def test_live_seam_passes_fixed_argv_and_execution_options_to_mock():
+def test_live_seam_rejects_arbitrary_executors():
     calls = []
-    identity = json.dumps({'Account': '111122223333',
-                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
     def executor(argv, **kwargs):
         calls.append((argv, kwargs))
-        return subprocess.CompletedProcess(argv, 0, identity if len(calls) == 1 else '{}', '')
-    result = aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
-                                  executor=executor, allow_live=True, expected_account_id='111122223333',
-                                  timeout=17, cost_authorized=True)
-    assert result.operation is not None
-    assert len(calls) == 2
-    assert calls[0][0][:3] == ['aws', 'sts', 'get-caller-identity']
-    assert calls[1][0][:3] == ['aws', 'iam', 'get-role']
-    assert all(kwargs == {'capture_output': True, 'text': True, 'timeout': 17,
-                          'shell': False, 'check': False} for _, kwargs in calls)
-    assert result.preflight.raw_stdout is None and result.operation.raw_stdout is None
+        return subprocess.CompletedProcess(argv, 0, '{}', '')
+    with pytest.raises(aws_adapters.AwsAdapterError, match='bounded shell=False'):
+        aws_adapters.execute('iam.get_role', {'role_name': 'deploy'}, 'lab-profile', 'eu-north-1',
+                             executor=executor, allow_live=True,
+                             expected_account_id='111122223333', timeout=17,
+                             cost_authorized=True)
+    assert calls == []
 
 
 def test_non_object_sts_response_fails_closed():

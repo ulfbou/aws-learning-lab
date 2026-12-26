@@ -188,18 +188,23 @@ def _validate_options(step_id: str, step: dict[str, Any]) -> None:
         ids.add(option['id'])
 
 
-def _reject_interpolation(step_id: str, value: Any, seen: set[int] | None = None) -> None:
-    seen = seen or set()
+def _reject_interpolation(step_id: str, value: Any, active: set[int] | None = None) -> None:
+    active = set() if active is None else active
     if isinstance(value, str) and ('${' in value or '{{' in value or '$(' in value):
         raise ScenarioError(f'step {step_id!r} contains unsafe variable interpolation')
     if isinstance(value, (dict, list)):
         identity = id(value)
-        if identity in seen:
+        if identity in active:
             raise ScenarioError(f'step {step_id!r} contains an unsupported recursive structure')
-        seen.add(identity)
-        children = value.values() if isinstance(value, dict) else value
-        for child in children:
-            _reject_interpolation(step_id, child, seen)
+        active.add(identity)
+        if isinstance(value, dict):
+            for key, child in value.items():
+                _reject_interpolation(step_id, key, active)
+                _reject_interpolation(step_id, child, active)
+        else:
+            for child in value:
+                _reject_interpolation(step_id, child, active)
+        active.remove(identity)
 
 
 def _validate_targets(steps: dict[str, Any]) -> None:

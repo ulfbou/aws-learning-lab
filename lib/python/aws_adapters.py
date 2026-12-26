@@ -40,19 +40,19 @@ ARN = re.compile(r'^arn:[a-z0-9-]+:[a-z0-9-]*:[^:\s]*:[^\s]+$')
 REGION = re.compile(r'^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$')
 PROFILE = re.compile(r'^(?!-)[A-Za-z0-9_.@-]{1,64}$')
 OPERATION_COST_ASSURANCE = {
-    'sts.get_caller_identity': 'No incremental AWS charge for STS identity retrieval.',
-    'ec2.describe_vpcs': 'Read-only EC2 describe operation; no incremental resource charge.',
-    'ec2.describe_subnets': 'Read-only EC2 describe operation; no incremental resource charge.',
-    'ec2.describe_route_tables': 'Read-only EC2 describe operation; no incremental resource charge.',
-    'ec2.describe_security_groups': 'Read-only EC2 describe operation; no incremental resource charge.',
-    'ec2.describe_network_acls': 'Read-only EC2 describe operation; no incremental resource charge.',
-    'ec2.describe_vpc_endpoints': 'Read-only EC2 describe operation; no incremental resource charge.',
-    'iam.get_role': 'Read-only IAM role metadata operation; no incremental resource charge.',
-    'iam.list_attached_role_policies': 'Read-only IAM policy listing operation; no incremental resource charge.',
-    'iam.get_policy_version': 'Read-only IAM policy version operation; no incremental resource charge.',
-    'iam.get_role_policy': 'Read-only IAM role policy operation; no incremental resource charge.',
-    'iam.simulate_principal': 'Policy simulator is subject to AWS API availability and documented simulator limits; no resource or mutation charge.',
-    'iam.simulate_custom': 'Policy simulator is subject to AWS API availability and documented simulator limits; no resource or mutation charge.',
+    'sts.get_caller_identity': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'No incremental AWS charge for STS identity retrieval.'},
+    'ec2.describe_vpcs': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
+    'ec2.describe_subnets': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
+    'ec2.describe_route_tables': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
+    'ec2.describe_security_groups': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
+    'ec2.describe_network_acls': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
+    'ec2.describe_vpc_endpoints': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only describe operation; no resource or mutation charge.'},
+    'iam.get_role': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
+    'iam.list_attached_role_policies': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
+    'iam.get_policy_version': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
+    'iam.get_role_policy': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Read-only IAM metadata operation; no resource or mutation charge.'},
+    'iam.simulate_principal': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Policy simulator request only; no resource or mutation charge and simulator limits apply.'},
+    'iam.simulate_custom': {'status': 'documented_spec', 'source': '.dx/implementation-specification.md section 7', 'assurance': 'Policy simulator request only; no resource or mutation charge and simulator limits apply.'},
 }
 DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
 
@@ -93,10 +93,13 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
-def operation_cost_assurance(operation: str) -> str:
+def operation_cost_assurance(operation: str) -> dict[str, str]:
     if operation not in OPERATION_COST_ASSURANCE:
         raise AwsAdapterError(f'cost assurance is not established for operation: {operation}')
-    return OPERATION_COST_ASSURANCE[operation]
+    assurance = OPERATION_COST_ASSURANCE[operation]
+    if assurance.get('status') != 'documented_spec':
+        raise AwsAdapterError(f'cost assurance is insufficient for operation: {operation}')
+    return assurance
 
 
 def _validate_profile(profile: str | None) -> list[str]:
@@ -283,16 +286,24 @@ def sanitized_argv(argv: list[str]) -> list[str]:
     return result
 
 
-def bounded_subprocess_executor(max_output_bytes: int) -> Callable[..., Any]:
+def bounded_subprocess_executor(max_output_bytes: int,
+                                 cancel_event: Any | None = None) -> Callable[..., Any]:
+    if not isinstance(max_output_bytes, int) or isinstance(max_output_bytes, bool) or not 1024 <= max_output_bytes <= 10 * 1024 * 1024:
+        raise AwsAdapterError('max_output_bytes must be an integer from 1024 to 10485760')
+
     def execute(argv: list[str], timeout: int = 30, **kwargs: Any) -> subprocess.CompletedProcess:
-        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   shell=False, bufsize=0)
+        try:
+            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       shell=False, bufsize=0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise exc
+
         captured = {'stdout': bytearray(), 'stderr': bytearray()}
         truncated = {'stdout': False, 'stderr': False}
 
         def read_stream(stream_name: str, stream: Any) -> None:
             while True:
-                chunk = os.read(stream.fileno(), 4096)
+                chunk = stream.read(4096)
                 if not chunk:
                     break
                 remaining = max_output_bytes - len(captured[stream_name])
@@ -307,23 +318,48 @@ def bounded_subprocess_executor(max_output_bytes: int) -> Callable[..., Any]:
         ]
         for thread in threads:
             thread.start()
-        try:
-            returncode = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            returncode = process.wait()
-            raise subprocess.TimeoutExpired(argv, timeout,
-                                            output=bytes(captured['stdout']),
-                                            stderr=bytes(captured['stderr']) + b'[stdout/stderr capture truncated]' if truncated['stdout'] or truncated['stderr'] else bytes(captured['stderr']))
+
+        cancelled = False
+        deadline = time.monotonic() + timeout
+        while process.poll() is None:
+            if cancel_event is not None and getattr(cancel_event, 'is_set', lambda: False)():
+                cancelled = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+        timed_out = process.poll() is None and not cancelled and time.monotonic() >= deadline
+        if cancelled or timed_out:
+            process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1)
+
         for thread in threads:
             thread.join(timeout=1)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
         stdout = bytes(captured['stdout']).decode('utf-8', errors='replace')
         stderr = bytes(captured['stderr']).decode('utf-8', errors='replace')
         if truncated['stdout']:
             stdout += '\n[stdout truncated at execution limit]\n'
         if truncated['stderr']:
             stderr += '\n[stderr truncated at execution limit]\n'
-        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+        if cancelled:
+            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr + '\n[cancelled]')
+        if timed_out:
+            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+    setattr(execute, '_bounded_output_limit', max_output_bytes)
+    setattr(execute, '_bounded_shell_false', True)
     return execute
 
 
@@ -369,6 +405,8 @@ def classify_aws_error(stderr: str, exit_code: int | None, error_class: str | No
         return 'Timeout'
     if 'expiredtoken' in text or 'session is expired' in text:
         return 'ExpiredSSOOrSessionToken'
+    if 'service control policy' in text or 'explicitdeny from scp' in text or 'implicitdeny' in text and 'scp' in text:
+        return 'SCPOrOrganizationRestriction'
     if 'accessdenied' in text or 'access denied' in text:
         return 'AccessDenied'
     if 'invalidclienttokenid' in text or 'invalid access key' in text:
@@ -377,8 +415,6 @@ def classify_aws_error(stderr: str, exit_code: int | None, error_class: str | No
         return 'Throttling'
     if 'unsupported' in text or 'unsupportedoperation' in text:
         return 'UnsupportedOperation'
-    if 'scp' in text or 'service control policy' in text:
-        return 'SCPOrOrganizationRestriction'
     if error_class:
         return error_class
     if exit_code not in (None, 0):
@@ -442,13 +478,22 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
             region: str | None, *, executor: Callable[..., Any] | None = None,
             allow_live: bool = False, expected_account_id: str | None = None,
             timeout: int = 30, max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
-            cost_authorized: bool = False) -> AdapterResult:
+            cost_authorized: bool = False, cancel_event: Any | None = None,
+            request_callback: Callable[..., Any] | None = None,
+            completion_callback: Callable[..., Any] | None = None) -> AdapterResult:
     if allow_live is not True:
         raise AwsAdapterError('live AWS execution is prohibited when allow_live=False')
-    if executor is None:
-        raise AwsAdapterError('AWS execution requires an explicit executor')
+    if not isinstance(max_output_bytes, int) or isinstance(max_output_bytes, bool) or not 1024 <= max_output_bytes <= 10 * 1024 * 1024:
+        raise AwsAdapterError('max_output_bytes must be an integer from 1024 to 10485760')
     if not isinstance(expected_account_id, str) or not re.fullmatch(r'[0-9]{12}', expected_account_id):
         raise AwsAdapterError('expected_account_id is required and must be a 12-digit AWS account ID')
+    validate_target_parameters(operation, parameters)
+    if executor is None:
+        executor = bounded_subprocess_executor(max_output_bytes, cancel_event)
+    if getattr(executor, '_bounded_shell_false', False) is not True:
+        raise AwsAdapterError('executor must be the bounded shell=False AWS executor')
+    if getattr(executor, '_bounded_output_limit', None) != max_output_bytes:
+        raise AwsAdapterError('executor output limit does not match the requested limit')
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 300:
         raise AwsAdapterError('timeout must be an integer from 1 to 300 seconds')
     if operation not in ALLOWED_OPERATIONS:
@@ -463,11 +508,14 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
     if not isinstance(region, str) or not REGION.fullmatch(region):
         raise AwsAdapterError('explicit AWS Region is required for live execution')
 
-    validate_target_parameters(operation, parameters)
     preflight_argv = fixed_argv('sts.get_caller_identity', {}, profile, region)
+    if request_callback:
+        request_callback('sts.get_caller_identity', preflight_argv)
     preflight = _run_command(preflight_argv, executor, timeout, max_output_bytes)
     preflight.operation = 'sts.get_caller_identity'
     preflight.region = region
+    if completion_callback and not preflight.timeout:
+        completion_callback(preflight)
 
     if preflight.exit_code != 0:
         preflight.limitations = ['Identity preflight failed; target operation was not invoked.',
@@ -490,6 +538,8 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
                              'STS identity evidence does not authorize the target API operation.']
 
     operation_argv = fixed_argv(operation, parameters, profile, region)
+    if request_callback:
+        request_callback(operation, operation_argv)
     operation_evidence = _run_command(operation_argv, executor, timeout, max_output_bytes)
     operation_evidence.operation = operation
     operation_evidence.account_fingerprint = preflight.account_fingerprint
@@ -500,13 +550,18 @@ def execute(operation: str, parameters: dict[str, Any], profile: str | None,
                                       'AWS observation does not prove architectural packet or authorization behavior.',
                                       f'Failure class: {classify_aws_error(operation_evidence.stderr, operation_evidence.exit_code, operation_evidence.error_class)}.']
     preflight.provenance = 'aws_observed'
+    if completion_callback:
+        if operation_evidence is not None and not operation_evidence.timeout:
+            completion_callback(operation_evidence)
     return AdapterResult(preflight=preflight, operation=operation_evidence, allowed_live=True)
 
 
 def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | None,
                    region: str | None, *, executor: tuple[dict[str, Any], ...], expected_account_id: str,
                    timeout: int = 30, max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
-                   cost_authorized: bool = True) -> AdapterResult:
+                   cost_authorized: bool = True,
+                   request_callback: Callable[..., Any] | None = None,
+                   completion_callback: Callable[..., Any] | None = None) -> AdapterResult:
     """Evaluate prerecorded responses only; callable executors are never accepted."""
     if type(executor) is not tuple or not executor or len(executor) > 2:
         raise AwsAdapterError('mocked execution requires a tuple of one or two response mappings, not an executor')
@@ -542,10 +597,14 @@ def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | No
         return subprocess.CompletedProcess(argv, response.get('returncode', 0),
                                            response.get('stdout', ''), response.get('stderr', ''))
 
+    if request_callback:
+        request_callback('sts.get_caller_identity', preflight_argv)
     preflight = _run_command(preflight_argv, recorded_response, timeout, max_output_bytes)
     preflight.operation = 'sts.get_caller_identity'
     preflight.region = region
     preflight.provenance = 'aws_simulated'
+    if completion_callback and not preflight.timeout:
+        completion_callback(preflight)
     if preflight.exit_code != 0:
         preflight.limitations = ['Mocked STS preflight failed; target operation was not invoked.',
                                  f'Failure class: {classify_aws_error(preflight.stderr, preflight.exit_code, preflight.error_class)}.']
@@ -563,12 +622,17 @@ def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | No
     preflight.account_fingerprint = hashlib.sha256(account.encode('utf-8')).hexdigest()
     preflight.limitations = ['Mocked STS preflight only; no live AWS identity was observed.']
     operation_argv = fixed_argv(operation, parameters, profile, region)
+    if request_callback:
+        request_callback(operation, operation_argv)
     operation_evidence = _run_command(operation_argv, recorded_response, timeout, max_output_bytes)
     operation_evidence.operation = operation
     operation_evidence.account_fingerprint = preflight.account_fingerprint
     operation_evidence.region = region
     operation_evidence.raw_stdout = None
     operation_evidence.provenance = 'aws_simulated'
+    if completion_callback:
+        if not operation_evidence.timeout:
+            completion_callback(operation_evidence)
     operation_evidence.limitations = ['Mocked AWS response only; not a live AWS observation.',
                                       'An AWS error proves only that the attempted API call returned that error.',
                                       'No architectural or authorization conclusion is proved.',
