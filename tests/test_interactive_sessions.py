@@ -47,6 +47,43 @@ def test_session_identifier_cannot_escape_external_workspace(tmp_path, monkeypat
         learn_session.resolve_session(root, '..')
 
 
+def test_trailing_corruption_is_quarantined_separately(tmp_path):
+    directory = tmp_path / 'session'
+    directory.mkdir()
+    (directory / 'session.json').write_text('{}', encoding='utf-8')
+    (directory / 'events.jsonl').write_text(json.dumps({'sequence': 1, 'type': 'session_started', 'payload': {}}) + '\n{trailing', encoding='utf-8')
+    with pytest.raises(learn_session.SessionError, match='trailing.*events.truncated.jsonl'):
+        learn_session.load_session(directory)
+    assert (directory / 'events.truncated.jsonl').is_file()
+    assert not (directory / 'events.interior-corrupted.jsonl').exists()
+
+
+def test_interior_corruption_is_quarantined_separately(tmp_path):
+    directory = tmp_path / 'session'
+    directory.mkdir()
+    (directory / 'session.json').write_text('{}', encoding='utf-8')
+    (directory / 'events.jsonl').write_text('{interior\n' + json.dumps({'sequence': 2, 'type': 'session_started', 'payload': {}}) + '\n', encoding='utf-8')
+    with pytest.raises(learn_session.SessionError, match='interior.*events.interior-corrupted.jsonl'):
+        learn_session.load_session(directory)
+    assert (directory / 'events.interior-corrupted.jsonl').is_file()
+    assert not (directory / 'events.truncated.jsonl').exists()
+
+
+def test_report_reconstructs_prediction_revision_evidence_and_transfer(tmp_path):
+    session = {'session_id': 'test', 'scenario_id': 'iam-boundary', 'status': 'completed', 'offline': True}
+    events = [
+        {'sequence': 1, 'timestamp': '2026-01-01T00:00:00Z', 'step': 'predict_boundary', 'type': 'prediction_committed', 'payload': {'option_id': 'boundary-explicit'}, 'provenance': 'learner_claim', 'evidence_refs': []},
+        {'sequence': 2, 'timestamp': '2026-01-01T00:00:01Z', 'step': 'evidence_boundary', 'type': 'evidence_viewed', 'payload': {'operation': 'boundary_match'}, 'provenance': 'fixture', 'evidence_refs': ['evidence/test.stdout.txt']},
+        {'sequence': 3, 'timestamp': '2026-01-01T00:00:02Z', 'step': 'transfer_reflection', 'type': 'reflection_recorded', 'payload': {'text': 'inspect trust'}, 'provenance': 'learner_claim', 'evidence_refs': []},
+    ]
+    scenario = learn_schema.load_scenario(learn_cli.fixture_scenario_path(REPO_ROOT))
+    report = learn_session.report_markdown(session, events, scenario)
+    assert 'Prediction and choice record' in report
+    assert 'Evidence and revision record' in report
+    assert 'Transfer record' in report
+    assert 'evidence/test.stdout.txt' in report
+
+
 def test_replay_recovers_a_completed_step_after_stale_checkpoint(tmp_path):
     directory = tmp_path / 'session'
     directory.mkdir()
@@ -120,6 +157,8 @@ def test_completed_operation_recovers_evidence_without_reexecution(tmp_path, mon
     learn_session.append_event(directory, session, 'step_advanced', 'select_evidence',
                                {'from': 'select_evidence', 'to': 'evidence_identity'}, 'derived')
     refs = learn_session.save_evidence(directory, 'saved', 'identity_match', 'saved output', '', 'fixture', {})
+    learn_session.append_event(directory, session, 'operation_requested', 'evidence_identity',
+                               {'operation': 'identity_match'}, 'fixture', refs)
     learn_session.append_event(directory, session, 'operation_completed', 'evidence_identity',
                                {'operation': 'identity_match'}, 'fixture', refs)
     def forbidden(*args, **kwargs):

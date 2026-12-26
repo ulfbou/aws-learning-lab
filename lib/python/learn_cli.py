@@ -250,24 +250,25 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                 for option in step['options']:
                     print(f"  {option['id']}: {option['label']}")
                 answer = _prompt_control('Choice (or help/back/evidence/status/save/quit): ').strip()
+                navigated_back = False
                 while answer in ('help', 'back', 'evidence', 'status', 'save', 'quit'):
                     if answer == 'help':
                         _show_interactive_help()
                     elif answer == 'back':
                         print('Back is available only where no committed evidence or external action would be undone.')
-                        if not visited:
+                        if any(e.get('type') == 'operation_requested' or e.get('type') == 'evidence_viewed'
+                               for e in learn_session.replay_events(directory)):
+                            print('Back refused: evidence or an operation at this branch is already committed.')
+                        elif not visited:
                             print('Nothing reversible is available at this step.')
                         else:
-                            target = visited[-1]
-                            if any(e.get('type') == 'evidence_viewed' for e in learn_session.replay_events(directory)):
-                                print('Back refused: evidence at this branch is already committed.')
-                            else:
-                                visited.pop()
-                                learn_session.append_event(directory, session, 'step_advanced', current,
-                                                           {'from': current, 'to': target, 'back': True}, 'derived')
-                                learn_session.update_checkpoint(directory, session, 'in_progress', target)
-                                current = target
-                                break
+                            target = visited.pop()
+                            learn_session.append_event(directory, session, 'step_advanced', current,
+                                                       {'from': current, 'to': target, 'back': True}, 'derived')
+                            learn_session.update_checkpoint(directory, session, 'in_progress', target)
+                            current = target
+                            navigated_back = True
+                            break
                     elif answer == 'evidence':
                         _show_evidence(directory)
                     elif answer == 'status':
@@ -284,6 +285,8 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                         print('Session paused and resumable.')
                         return 0
                     answer = _prompt_control('Choice: ').strip()
+                if navigated_back:
+                    continue
                 option = next((o for o in step['options'] if o['id'] == answer), None)
                 if option is None:
                     print('Choose one of the listed option IDs.')

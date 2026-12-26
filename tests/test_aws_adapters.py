@@ -1,4 +1,4 @@
-"""Mocked acceptance tests for Phase 2 AWS CLI adapters. No live AWS calls."""
+"""Mocked AWS CLI adapter behavior. No live AWS calls."""
 from __future__ import annotations
 
 import json
@@ -115,10 +115,11 @@ def test_redaction_and_external_evidence_hashes(tmp_path):
     stdout = (directory / 'evidence' / 'event-1.sts.get_caller_identity.stdout.txt').read_text()
     stderr = (directory / 'evidence' / 'event-1.sts.get_caller_identity.stderr.txt').read_text()
     meta = json.loads((directory / 'evidence' / 'event-1.sts.get_caller_identity.meta.json').read_text())
-    assert '<redacted>' in stdout
+    assert 'identity_preflight' in stdout
     assert '111122223333' not in stdout
     assert 'AKIA1234567890ABCDEF' not in stdout
-    assert stderr == 'secret'
+    assert stderr == 'Success\n'
+    assert 'secret' not in stderr
     assert meta['redacted'] is True
     assert meta['exit_code'] == 0
     assert meta['account_fingerprint'] == 'fingerprint'
@@ -261,6 +262,41 @@ def test_mocked_result_persists_in_learner_session(tmp_path, monkeypatch):
     events = learn_session.record_aws_adapter_result(directory, session, 'aws_evidence', result)
     assert any(e['type'] == 'operation_completed' for e in events)
     assert any(e['type'] == 'evidence_viewed' for e in events)
+
+
+def test_allowlist_is_separate_from_documented_cost_assurance(monkeypatch):
+    assert 'iam.get_role' in aws_adapters.ALLOWED_OPERATIONS
+    monkeypatch.delitem(aws_adapters.OPERATION_COST_ASSURANCE, 'iam.get_role')
+    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
+        aws_adapters.operation_cost_assurance('iam.get_role')
+
+
+def test_bounded_subprocess_executor_caps_output_during_capture():
+    executor = aws_adapters.bounded_subprocess_executor(1024)
+    completed = executor([sys.executable, '-c', 'import sys; sys.stdout.write("x" * 10000); sys.stderr.write("y" * 10000)'],
+                         timeout=5)
+    assert len(completed.stdout.encode('utf-8')) < 5000
+    assert len(completed.stderr.encode('utf-8')) < 5000
+    assert 'truncated at execution limit' in completed.stdout
+    assert 'truncated at execution limit' in completed.stderr
+
+
+def test_operation_persistence_does_not_include_raw_sensitive_output(tmp_path):
+    evidence = aws_adapters.CommandEvidence(
+        operation='iam.get_role', argv=['aws', 'iam', 'get-role', '--role-name', 'deploy'],
+        stdout=json.dumps({'SecretAccessKey': 'synth-secret', 'Role': {'Arn': 'arn:aws:iam::111122223333:role/deploy'}}),
+        stderr='AccessDenied synthetic-secret 111122223333', exit_code=254, timeout=False,
+        error_class=None, started_at='2026-01-01T00:00:00Z', ended_at='2026-01-01T00:00:01Z',
+        stdout_sha256='unused', stderr_sha256='unused', provenance='aws_simulated',
+        limitations=['mock only'], redacted=False)
+    refs = aws_adapters.save_evidence(tmp_path, 'operation-event', evidence)
+    stdout = (tmp_path / refs[0]).read_text(encoding='utf-8')
+    stderr = (tmp_path / refs[1]).read_text(encoding='utf-8')
+    assert 'synth-secret' not in stdout
+    assert '111122223333' not in stdout
+    assert stderr == 'AccessDenied\n'
+    assert 'synth-secret' not in stderr
+    assert '111122223333' not in stderr
 
 
 def test_no_executor_or_live_fallback():

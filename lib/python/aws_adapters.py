@@ -11,6 +11,8 @@ import json
 import re
 import os
 import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
@@ -37,7 +39,21 @@ POLICY_NAME = re.compile(r'^[A-Za-z0-9+=,.@_-]{1,128}$')
 ARN = re.compile(r'^arn:[a-z0-9-]+:[a-z0-9-]*:[^:\s]*:[^\s]+$')
 REGION = re.compile(r'^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$')
 PROFILE = re.compile(r'^(?!-)[A-Za-z0-9_.@-]{1,64}$')
-OPERATION_COST_ASSURANCE = frozenset(ALLOWED_OPERATIONS)
+OPERATION_COST_ASSURANCE = {
+    'sts.get_caller_identity': 'No incremental AWS charge for STS identity retrieval.',
+    'ec2.describe_vpcs': 'Read-only EC2 describe operation; no incremental resource charge.',
+    'ec2.describe_subnets': 'Read-only EC2 describe operation; no incremental resource charge.',
+    'ec2.describe_route_tables': 'Read-only EC2 describe operation; no incremental resource charge.',
+    'ec2.describe_security_groups': 'Read-only EC2 describe operation; no incremental resource charge.',
+    'ec2.describe_network_acls': 'Read-only EC2 describe operation; no incremental resource charge.',
+    'ec2.describe_vpc_endpoints': 'Read-only EC2 describe operation; no incremental resource charge.',
+    'iam.get_role': 'Read-only IAM role metadata operation; no incremental resource charge.',
+    'iam.list_attached_role_policies': 'Read-only IAM policy listing operation; no incremental resource charge.',
+    'iam.get_policy_version': 'Read-only IAM policy version operation; no incremental resource charge.',
+    'iam.get_role_policy': 'Read-only IAM role policy operation; no incremental resource charge.',
+    'iam.simulate_principal': 'Policy simulator is subject to AWS API availability and documented simulator limits; no resource or mutation charge.',
+    'iam.simulate_custom': 'Policy simulator is subject to AWS API availability and documented simulator limits; no resource or mutation charge.',
+}
 DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
 
 
@@ -80,7 +96,7 @@ def utc_now() -> str:
 def operation_cost_assurance(operation: str) -> str:
     if operation not in OPERATION_COST_ASSURANCE:
         raise AwsAdapterError(f'cost assurance is not established for operation: {operation}')
-    return 'zero-incremental-cost: allowlisted read/simulation operation; no provisioning or mutation'
+    return OPERATION_COST_ASSURANCE[operation]
 
 
 def _validate_profile(profile: str | None) -> list[str]:
@@ -267,6 +283,50 @@ def sanitized_argv(argv: list[str]) -> list[str]:
     return result
 
 
+def bounded_subprocess_executor(max_output_bytes: int) -> Callable[..., Any]:
+    def execute(argv: list[str], timeout: int = 30, **kwargs: Any) -> subprocess.CompletedProcess:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   shell=False, bufsize=0)
+        captured = {'stdout': bytearray(), 'stderr': bytearray()}
+        truncated = {'stdout': False, 'stderr': False}
+
+        def read_stream(stream_name: str, stream: Any) -> None:
+            while True:
+                chunk = os.read(stream.fileno(), 4096)
+                if not chunk:
+                    break
+                remaining = max_output_bytes - len(captured[stream_name])
+                if remaining > 0:
+                    captured[stream_name].extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    truncated[stream_name] = True
+
+        threads = [
+            threading.Thread(target=read_stream, args=('stdout', process.stdout), daemon=True),
+            threading.Thread(target=read_stream, args=('stderr', process.stderr), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            returncode = process.wait()
+            raise subprocess.TimeoutExpired(argv, timeout,
+                                            output=bytes(captured['stdout']),
+                                            stderr=bytes(captured['stderr']) + b'[stdout/stderr capture truncated]' if truncated['stdout'] or truncated['stderr'] else bytes(captured['stderr']))
+        for thread in threads:
+            thread.join(timeout=1)
+        stdout = bytes(captured['stdout']).decode('utf-8', errors='replace')
+        stderr = bytes(captured['stderr']).decode('utf-8', errors='replace')
+        if truncated['stdout']:
+            stdout += '\n[stdout truncated at execution limit]\n'
+        if truncated['stderr']:
+            stderr += '\n[stderr truncated at execution limit]\n'
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    return execute
+
+
 def account_fingerprint(stdout: str) -> str | None:
     try:
         document = json.loads(stdout)
@@ -350,8 +410,8 @@ def _run_command(argv: list[str], executor: Callable[..., Any], timeout: int,
         error_class = exc.__class__.__name__
 
     raw_stdout_for_fingerprint = stdout
-    stdout, stdout_redacted = redact(stdout)
-    stderr, stderr_redacted = redact(stderr)
+    stdout_redacted = False
+    stderr_redacted = False
     ended = utc_now()
     stdout_bytes = stdout.encode('utf-8')
     stderr_bytes = stderr.encode('utf-8')
@@ -516,11 +576,48 @@ def execute_mocked(operation: str, parameters: dict[str, Any], profile: str | No
     return AdapterResult(preflight=preflight, operation=operation_evidence, allowed_live=False)
 
 
+def sanitize_persisted_output(operation: str, stdout: str, stderr: str) -> tuple[str, str, bool]:
+    """Persist only an operation-specific allowlist, never arbitrary AWS response fields."""
+    changed = bool(stdout or stderr)
+    try:
+        document = json.loads(stdout) if stdout else None
+    except json.JSONDecodeError:
+        document = None
+    if operation == 'sts.get_caller_identity':
+        persisted = {'identity_preflight': 'validated' if isinstance(document, dict) and {'Account', 'Arn', 'UserId'} <= set(document) else 'not-validated'}
+    elif operation.startswith('ec2.'):
+        counts = {}
+        if isinstance(document, dict):
+            root_keys = {'ec2.describe_vpcs': 'Vpcs', 'ec2.describe_subnets': 'Subnets',
+                         'ec2.describe_route_tables': 'RouteTables', 'ec2.describe_security_groups': 'SecurityGroups',
+                         'ec2.describe_network_acls': 'NetworkAcls', 'ec2.describe_vpc_endpoints': 'VpcEndpoints'}
+            key = root_keys.get(operation)
+            value = document.get(key) if key else None
+            if isinstance(value, list):
+                counts[key] = len(value)
+        persisted = counts
+    elif operation == 'iam.get_role':
+        persisted = {'role_name': 'present' if isinstance(document, dict) and isinstance(document.get('Role'), dict) else 'unavailable'}
+    elif operation == 'iam.list_attached_role_policies':
+        persisted = {'policy_count': len(document.get('AttachedPolicies', [])) if isinstance(document, dict) and isinstance(document.get('AttachedPolicies'), list) else 0}
+    elif operation == 'iam.get_policy_version':
+        persisted = {'policy_version': 'present' if isinstance(document, dict) and isinstance(document.get('PolicyVersion'), dict) else 'unavailable'}
+    elif operation == 'iam.get_role_policy':
+        persisted = {'role_policy': 'present' if isinstance(document, dict) and isinstance(document.get('PolicyDocument'), dict) else 'unavailable'}
+    elif operation in ('iam.simulate_principal', 'iam.simulate_custom'):
+        results = document.get('EvaluationResults') if isinstance(document, dict) else None
+        persisted = {'evaluation_result_count': len(results) if isinstance(results, list) else 0}
+    else:
+        persisted = {}
+    error_class = classify_aws_error(stderr, None, None)
+    stderr_persisted = '' if not stderr else f'{error_class}\n'
+    return json.dumps(persisted, sort_keys=True) + '\n', stderr_persisted, changed
+
+
 def save_evidence(directory: Path, event_id: str, evidence: CommandEvidence) -> list[str]:
     evidence_dir = directory / 'evidence'
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    stdout, stdout_changed = redact(evidence.stdout)
-    stderr, stderr_changed = redact(evidence.stderr)
+    stdout, stderr, changed = sanitize_persisted_output(evidence.operation, evidence.stdout, evidence.stderr)
     prefix = f'{event_id}.{evidence.operation}'
     stdout_path = evidence_dir / f'{prefix}.stdout.txt'
     stderr_path = evidence_dir / f'{prefix}.stderr.txt'
@@ -542,7 +639,7 @@ def save_evidence(directory: Path, event_id: str, evidence: CommandEvidence) -> 
         'region': evidence.region,
         'provenance': evidence.provenance,
         'limitations': evidence.limitations,
-        'redacted': evidence.redacted or stdout_changed or stderr_changed,
+        'redacted': changed or evidence.redacted,
     }
     temporary = meta_path.with_name(meta_path.name + '.tmp')
     temporary.write_text(json.dumps(meta, sort_keys=True, indent=2) + '\n', encoding='utf-8')

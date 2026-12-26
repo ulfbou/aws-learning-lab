@@ -25,10 +25,17 @@ class UniqueKeyLoader(yaml.SafeLoader):
 def _unique_mapping(loader: UniqueKeyLoader, node: yaml.MappingNode, deep=False):
     mapping = {}
     for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ScenarioError(f'duplicate YAML key {key!r}')
-        mapping[key] = loader.construct_object(value_node, deep=deep)
+        try:
+            key = loader.construct_object(key_node, deep=deep)
+            if not isinstance(key, (str, int, float, bool, type(None))):
+                raise ScenarioError(f'invalid YAML key {key!r}; keys must be scalar strings or numbers')
+            if key in mapping:
+                raise ScenarioError(f'duplicate YAML key {key!r}')
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        except ScenarioError:
+            raise
+        except (TypeError, ValueError, AttributeError, yaml.YAMLError) as exc:
+            raise ScenarioError(f'malformed YAML mapping key: {exc}') from exc
     return mapping
 
 
@@ -41,18 +48,24 @@ def load_scenario(path: Path) -> dict[str, Any]:
         data = yaml.load(text, Loader=UniqueKeyLoader)
     except ScenarioError:
         raise
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ScenarioError(f'cannot load scenario {path}: {exc}') from exc
-    validate_scenario(data)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, TypeError, ValueError, AttributeError) as exc:
+        raise ScenarioError(f'cannot load scenario {path}: malformed YAML ({exc})') from exc
+    try:
+        validate_scenario(data)
+    except ScenarioError:
+        raise
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        raise ScenarioError(f'malformed scenario structure: {exc}') from exc
     return data
 
 
 def validate_scenario(data: Any) -> None:
     if not isinstance(data, dict):
         raise ScenarioError('scenario root must be a mapping')
-    unknown = set(data) - SCHEMA_KEYS
+    unknown_keys = [key for key in data if not isinstance(key, str) or key not in SCHEMA_KEYS]
+    unknown = unknown_keys
     if unknown:
-        raise ScenarioError(f'unknown scenario keys: {sorted(unknown)}')
+        raise ScenarioError(f'unknown scenario keys: {sorted(map(str, unknown))}')
     required = {'schema_version', 'id', 'title', 'week', 'objective', 'prerequisites', 'mode',
                 'cost_policy', 'capabilities', 'variables', 'steps', 'completion'}
     missing = required - set(data)
@@ -60,7 +73,7 @@ def validate_scenario(data: Any) -> None:
         raise ScenarioError(f'missing required scenario keys: {sorted(missing)}')
     if data['schema_version'] != 1:
         raise ScenarioError('schema_version must be 1')
-    if not isinstance(data['id'], str) or not data['id']:
+    if not isinstance(data['id'], str) or not data['id'].strip():
         raise ScenarioError('id must be a non-empty string')
     if not isinstance(data['title'], str) or not data['title'].strip():
         raise ScenarioError('title must be a non-empty string')
@@ -72,9 +85,9 @@ def validate_scenario(data: Any) -> None:
         raise ScenarioError('mode must be offline, aws-read or hybrid')
     if data['mode'] != 'offline':
         raise ScenarioError('Phase 1 only permits mode: offline')
-    if not isinstance(data['week'], int) or data['week'] not in (1, 2):
+    if not isinstance(data['week'], int) or isinstance(data['week'], bool) or data['week'] not in (1, 2):
         raise ScenarioError('week must be 1 or 2')
-    if not isinstance(data['prerequisites'], list) or not all(isinstance(v, str) for v in data['prerequisites']):
+    if not isinstance(data['prerequisites'], list) or not all(isinstance(v, str) and v.strip() for v in data['prerequisites']):
         raise ScenarioError('prerequisites must be a list of strings')
     if not isinstance(data['capabilities'], list):
         raise ScenarioError('capabilities must be a list')
@@ -175,15 +188,18 @@ def _validate_options(step_id: str, step: dict[str, Any]) -> None:
         ids.add(option['id'])
 
 
-def _reject_interpolation(step_id: str, value: Any) -> None:
+def _reject_interpolation(step_id: str, value: Any, seen: set[int] | None = None) -> None:
+    seen = seen or set()
     if isinstance(value, str) and ('${' in value or '{{' in value or '$(' in value):
         raise ScenarioError(f'step {step_id!r} contains unsafe variable interpolation')
-    if isinstance(value, dict):
-        for child in value.values():
-            _reject_interpolation(step_id, child)
-    if isinstance(value, list):
-        for child in value:
-            _reject_interpolation(step_id, child)
+    if isinstance(value, (dict, list)):
+        identity = id(value)
+        if identity in seen:
+            raise ScenarioError(f'step {step_id!r} contains an unsupported recursive structure')
+        seen.add(identity)
+        children = value.values() if isinstance(value, dict) else value
+        for child in children:
+            _reject_interpolation(step_id, child, seen)
 
 
 def _validate_targets(steps: dict[str, Any]) -> None:

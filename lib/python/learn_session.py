@@ -113,33 +113,54 @@ def replay_events(directory: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         raise SessionError('events.jsonl is missing')
     events = []
-    trailing = []
+    corrupted = []
     lines = path.read_text(encoding='utf-8').splitlines()
-    for raw in lines:
+    nonblank_indexes = [index for index, raw in enumerate(lines, start=1) if raw]
+    last_record_line = nonblank_indexes[-1] if nonblank_indexes else 0
+    for line_number, raw in enumerate(lines, start=1):
         if not raw:
             continue
         try:
             event = json.loads(raw)
         except json.JSONDecodeError:
-            trailing.append(raw)
+            corrupted.append((line_number, raw))
             continue
         required = {'sequence', 'type', 'payload'}
         if not isinstance(event, dict) or not required.issubset(event) or not isinstance(event['payload'], dict):
-            trailing.append(raw)
+            corrupted.append((line_number, raw))
             continue
         events.append(event)
-    if trailing:
-        quarantine = directory / 'events.truncated.jsonl'
-        if quarantine.exists():
-            quarantine = directory / 'events.truncated.jsonl'
-        quarantine.write_text('\n'.join(trailing) + '\n', encoding='utf-8')
-        raise SessionError('corrupted or truncated trailing event record detected and quarantined')
+    if corrupted:
+        trailing = last_record_line in (item[0] for item in corrupted)
+        quarantine_name = 'events.truncated.jsonl' if trailing else 'events.interior-corrupted.jsonl'
+        quarantine = directory / quarantine_name
+        with quarantine.open('a', encoding='utf-8', newline='\n') as handle:
+            for line_number, raw in corrupted:
+                handle.write(json.dumps({'line_number': line_number, 'raw': raw}, sort_keys=True) + '\n')
+        if trailing:
+            raise SessionError('corrupted trailing event record detected and preserved in events.truncated.jsonl')
+        raise SessionError('corrupted interior event record detected and preserved in events.interior-corrupted.jsonl')
     expected = 1
+    seen_requested = set()
+    seen_completed = set()
     for event in events:
         if event.get('sequence') != expected:
             raise SessionError(f'non-monotonic event sequence: expected {expected}, got {event.get("sequence")}')
         if event.get('provenance') is not None and event.get('provenance') not in ('aws_observed', 'aws_simulated', 'fixture', 'learner_claim', 'derived'):
             raise SessionError(f'invalid provenance enum in event sequence {expected}')
+        event_type = event.get('type')
+        payload = event.get('payload', {})
+        operation = payload.get('operation')
+        key = (event.get('step'), operation)
+        if event_type == 'operation_requested':
+            seen_requested.add(key)
+        elif event_type == 'operation_completed':
+            if operation and event.get('evidence_refs') and key not in seen_requested:
+                raise SessionError(f'operation_completed precedes operation_requested at event sequence {expected}')
+            seen_completed.add(key)
+        elif event_type == 'evidence_viewed':
+            if operation and key not in seen_completed and event.get('evidence_refs'):
+                raise SessionError(f'evidence_viewed precedes operation completion at event sequence {expected}')
         expected += 1
     return events
 
@@ -299,19 +320,31 @@ def save_evidence(directory: Path, event_id: str, operation: str, stdout: str,
 def report_markdown(session: dict[str, Any], events: list[dict[str, Any]], scenario: dict[str, Any]) -> str:
     lines = [f'# {scenario["title"]}', '', f'Session: `{session["session_id"]}`',
              f'Scenario: `{session["scenario_id"]}`', f'Status: `{session["status"]}`',
-             f'Offline: `{str(session["offline"]).lower()}`', '', '## Learner record', '']
+             f'Offline: `{str(session["offline"]).lower()}`', '', '## Prediction and choice record', '']
+    prediction_types = ('prediction_committed', 'choice_recorded')
     for event in events:
-        if event['type'] in ('prediction_committed', 'choice_recorded', 'reflection_recorded',
-                             'evidence_viewed', 'operation_completed', 'session_completed'):
-            lines.append(f'- **{event["type"]}** ({event["step"]})')
+        if event['type'] in prediction_types:
+            lines.append(f'- **{event["type"]}** ({event["step"]}) at `{event["timestamp"]}`')
             lines.append(f'  - `{json.dumps(event["payload"], sort_keys=True)}`')
-            if event['evidence_refs']:
+    lines += ['', '## Evidence and revision record', '']
+    for event in events:
+        if event['type'] in ('operation_requested', 'operation_completed', 'evidence_viewed', 'reflection_recorded'):
+            lines.append(f'- **{event["type"]}** ({event["step"]}) at `{event["timestamp"]}` — `{event["provenance"]}`')
+            lines.append(f'  - `{json.dumps(event["payload"], sort_keys=True)}`')
+            if event.get('evidence_refs'):
                 lines.append('  - Evidence: ' + ', '.join(f'`{ref}`' for ref in event['evidence_refs']))
+    lines += ['', '## Transfer record', '']
+    transfer_events = [event for event in events if event['step'] in ('transfer', 'transfer_reflection')]
+    if transfer_events:
+        for event in transfer_events:
+            if event['type'] in ('choice_recorded', 'prediction_committed', 'reflection_recorded'):
+                lines.append(f'- **{event["type"]}** ({event["step"]}) at `{event["timestamp"]}`')
+                lines.append(f'  - `{json.dumps(event["payload"], sort_keys=True)}`')
+    else:
+        lines.append('- No transfer event recorded.')
     lines += ['', '## Event provenance', '']
     for event in events:
         lines.append(f'- `{event["sequence"]}` **{event["type"]}** at `{event["timestamp"]}` — `{event["provenance"]}`')
-        if event.get('evidence_refs'):
-            lines.append('  - Evidence: ' + ', '.join(f'`{ref}`' for ref in event['evidence_refs']))
     lines += ['', '## Evidence limitations', '']
     for limitation in scenario.get('fixture', {}).get('limitations', []):
         lines.append(f'- {limitation}')
