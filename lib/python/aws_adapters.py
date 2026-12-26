@@ -41,7 +41,59 @@ REGION = re.compile(r'^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$')
 PROFILE = re.compile(r'^(?!-)[A-Za-z0-9_.@-]{1,64}$')
 IAM_COST_SOURCE = 'https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction.html'
 SIMULATOR_SOURCE = 'https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html'
+EC2_PRICING_SOURCE = 'https://aws.amazon.com/ec2/pricing/'
+VPC_PRICING_SOURCE = 'https://aws.amazon.com/vpc/pricing/'
+EC2_DESCRIBE_COST_LIMITATIONS = (
+    'Assesses the EC2/VPC API request only; it creates no resource and invokes no paid analysis or data processing. '
+    'Existing resource charges (including interface endpoints, NAT gateways, paid IPAM tiers, and traffic analysis) '
+    'are independent of this read. AWS documents that duplicate CloudTrail management-event trail deliveries can '
+    'incur charges; account-specific trail configuration was not inspected, so this is not an account-wide billing guarantee.'
+)
 OPERATION_COST_ASSURANCE = {
+    'ec2.describe_vpcs': {
+        'status': 'documented_zero_incremental_cost',
+        'source': 'https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeVpcs.html; ' + EC2_PRICING_SOURCE + '; ' + VPC_PRICING_SOURCE,
+        'assessment_date': '2026-12-26',
+        'assurance': 'Metadata-only VPC inventory request. EC2/VPC pricing identifies charges for provisioned/used resources and analyses, not this DescribeVpcs request.',
+        'limitations': EC2_DESCRIBE_COST_LIMITATIONS,
+    },
+    'ec2.describe_subnets': {
+        'status': 'documented_zero_incremental_cost',
+        'source': 'https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSubnets.html; ' + EC2_PRICING_SOURCE + '; ' + VPC_PRICING_SOURCE,
+        'assessment_date': '2026-12-26',
+        'assurance': 'Metadata-only subnet inventory request. EC2/VPC pricing identifies charges for provisioned/used resources and analyses, not this DescribeSubnets request.',
+        'limitations': EC2_DESCRIBE_COST_LIMITATIONS,
+    },
+    'ec2.describe_route_tables': {
+        'status': 'documented_zero_incremental_cost',
+        'source': 'https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeRouteTables.html; ' + EC2_PRICING_SOURCE + '; ' + VPC_PRICING_SOURCE,
+        'assessment_date': '2026-12-26',
+        'assurance': 'Metadata-only route-table inventory request. It returns configuration and does not run reachability or network-access analysis; EC2/VPC pricing does not identify a fee for this request.',
+        'limitations': EC2_DESCRIBE_COST_LIMITATIONS,
+    },
+    'ec2.describe_security_groups': {
+        'status': 'documented_zero_incremental_cost',
+        'source': 'https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSecurityGroups.html; ' + EC2_PRICING_SOURCE + '; ' + VPC_PRICING_SOURCE,
+        'assessment_date': '2026-12-26',
+        'assurance': 'Metadata-only security-group rules inventory request. EC2/VPC pricing identifies charges for provisioned/used resources and analyses, not this DescribeSecurityGroups request.',
+        'limitations': EC2_DESCRIBE_COST_LIMITATIONS,
+    },
+    'ec2.describe_network_acls': {
+        'status': 'documented_zero_incremental_cost',
+        'source': 'https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeNetworkAcls.html; ' + EC2_PRICING_SOURCE + '; ' + VPC_PRICING_SOURCE,
+        'assessment_date': '2026-12-26',
+        'assurance': 'Metadata-only network-ACL rules inventory request. EC2/VPC pricing identifies charges for provisioned/used resources and analyses, not this DescribeNetworkAcls request.',
+        'limitations': EC2_DESCRIBE_COST_LIMITATIONS,
+    },
+    'ec2.describe_vpc_endpoints': {
+        'status': 'documented_zero_incremental_cost',
+        'source': 'https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeVpcEndpoints.html; ' + EC2_PRICING_SOURCE + '; ' + VPC_PRICING_SOURCE,
+        'assessment_date': '2026-12-26',
+        'assurance': 'Metadata-only VPC endpoint inventory request; it does not create or use an endpoint. Endpoint hourly and data-processing charges apply to endpoint resources/traffic, not this DescribeVpcEndpoints request.',
+        'limitations': EC2_DESCRIBE_COST_LIMITATIONS,
+    },
+}
+OPERATION_COST_ASSURANCE.update({
     'sts.get_caller_identity': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM and AWS STS features as offered at no additional charge. This covers the STS identity request only, not services accessed using its credentials.'},
     'iam.get_role': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
     'iam.list_attached_role_policies': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
@@ -49,7 +101,7 @@ OPERATION_COST_ASSURANCE = {
     'iam.get_role_policy': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge; this IAM metadata request does not itself access another AWS service.'},
     'iam.simulate_principal': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE + '; ' + SIMULATOR_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge and states policy simulation does not send a request to another AWS service; simulator limits apply.'},
     'iam.simulate_custom': {'status': 'documented_zero_incremental_cost', 'source': IAM_COST_SOURCE + '; ' + SIMULATOR_SOURCE, 'assurance': 'AWS documents IAM as offered at no additional charge and states policy simulation does not send a request to another AWS service; simulator limits apply.'},
-}
+})
 DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
 
 

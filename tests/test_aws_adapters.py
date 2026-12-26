@@ -358,18 +358,66 @@ def test_forged_executor_attributes_cannot_bypass_internal_executor_control():
     assert calls == []
 
 
-def test_documented_cost_assurance_fails_closed_for_unverified_operations(monkeypatch):
+@pytest.mark.parametrize('operation,api_action', [
+    ('ec2.describe_vpcs', 'Vpcs'),
+    ('ec2.describe_subnets', 'Subnets'),
+    ('ec2.describe_route_tables', 'RouteTables'),
+    ('ec2.describe_security_groups', 'SecurityGroups'),
+    ('ec2.describe_network_acls', 'NetworkAcls'),
+    ('ec2.describe_vpc_endpoints', 'VpcEndpoints'),
+])
+def test_ec2_describe_cost_assurance_has_operation_specific_evidence(operation, api_action):
+    assurance = aws_adapters.operation_cost_assurance(operation)
+    assert assurance['status'] == 'documented_zero_incremental_cost'
+    assert assurance['assessment_date'] == '2026-12-26'
+    assert f'API_Describe{api_action}.html' in assurance['source']
+    assert 'https://aws.amazon.com/ec2/pricing/' in assurance['source']
+    assert 'https://aws.amazon.com/vpc/pricing/' in assurance['source']
+    assert 'duplicate CloudTrail' in assurance['limitations']
+
+
+def test_cost_assurance_accepts_all_allowlisted_ec2_describes_and_fails_closed(monkeypatch):
+    operations = {
+        'ec2.describe_vpcs', 'ec2.describe_subnets', 'ec2.describe_route_tables',
+        'ec2.describe_security_groups', 'ec2.describe_network_acls', 'ec2.describe_vpc_endpoints',
+    }
+    assert operations <= aws_adapters.ALLOWED_OPERATIONS
+    for operation in operations:
+        assert aws_adapters.operation_cost_assurance(operation)['status'] == 'documented_zero_incremental_cost'
+    monkeypatch.delitem(aws_adapters.OPERATION_COST_ASSURANCE, 'ec2.describe_vpcs')
+    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
+        aws_adapters.operation_cost_assurance('ec2.describe_vpcs')
+    monkeypatch.setitem(aws_adapters.OPERATION_COST_ASSURANCE, 'ec2.describe_vpcs',
+                       {'status': 'conditional', 'source': 'unverified'})
+    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
+        aws_adapters.operation_cost_assurance('ec2.describe_vpcs')
+
+
+@pytest.mark.parametrize('operation', [
+    'ec2.describe_vpcs',
+    'ec2.describe_subnets',
+    'ec2.describe_route_tables',
+    'ec2.describe_security_groups',
+    'ec2.describe_network_acls',
+    'ec2.describe_vpc_endpoints',
+])
+def test_mocked_ec2_describes_accept_only_the_existing_read_allowlist(operation):
+    identity = json.dumps({'Account': '111122223333',
+                           'Arn': 'arn:aws:iam::111122223333:user/lab', 'UserId': 'AIDAEXAMPLE'})
+    result = aws_adapters.execute_mocked(
+        operation, {'vpc_id': 'vpc-0123456789abcdef0'}, 'lab-profile', 'eu-north-1',
+        executor=({'stdout': identity}, {'stdout': '{}'}), expected_account_id='111122223333')
+    assert result.operation is not None and result.operation.operation == operation
+    assert result.allowed_live is False
+
+
+def test_existing_iam_cost_assurance_remains_documented():
     assert 'iam.get_role' in aws_adapters.ALLOWED_OPERATIONS
     assurance = aws_adapters.operation_cost_assurance('iam.get_role')
     assert assurance['status'] == 'documented_zero_incremental_cost'
     assert assurance['source'] == 'https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction.html'
     assert 'additional charge' in assurance['assurance']
     assert aws_adapters.operation_cost_assurance('sts.get_caller_identity')['status'] == 'documented_zero_incremental_cost'
-    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
-        aws_adapters.operation_cost_assurance('ec2.describe_vpcs')
-    monkeypatch.delitem(aws_adapters.OPERATION_COST_ASSURANCE, 'iam.get_role')
-    with pytest.raises(aws_adapters.AwsAdapterError, match='cost assurance'):
-        aws_adapters.operation_cost_assurance('iam.get_role')
 
 
 def test_scp_error_is_classified_before_access_denied():
