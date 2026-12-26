@@ -17,6 +17,15 @@ def fixture_scenario_path(root: Path) -> Path:
     return root / 'tests' / 'fixtures' / 'interactive' / 'iam-boundary.yaml'
 
 
+def scenario_paths(root: Path) -> dict[str, Path]:
+    base = root / 'tests' / 'fixtures' / 'interactive'
+    return {
+        'iam-boundary': base / 'iam-boundary.yaml',
+        'vpc-traffic-path': base / 'vpc-traffic-path.yaml',
+        's3-private-access': base / 's3-private-access.yaml',
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='labs learn', allow_abbrev=False,
                                      description='Offline interactive investigation CLI. No AWS calls.')
@@ -53,29 +62,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def command_list(root: Path, args: argparse.Namespace) -> int:
-    path = fixture_scenario_path(root)
-    try:
-        scenario = learn_schema.load_scenario(path)
-    except learn_schema.ScenarioError as exc:
-        print(f'ERROR: {exc}', file=sys.stderr)
-        return 2
-    item = {'id': scenario['id'], 'title': scenario['title'], 'week': scenario['week'],
-            'mode': scenario['mode'], 'cost_policy': scenario['cost_policy']}
+    items = []
+    for path in scenario_paths(root).values():
+        try:
+            scenario = learn_schema.load_scenario(path)
+        except learn_schema.ScenarioError as exc:
+            print(f'ERROR: {exc}', file=sys.stderr)
+            return 2
+        items.append({'id': scenario['id'], 'title': scenario['title'], 'week': scenario['week'],
+                      'mode': scenario['mode'], 'cost_policy': scenario['cost_policy']})
     if args.json:
-        print(json.dumps([item], sort_keys=True))
+        print(json.dumps(items, sort_keys=True))
     else:
-        print(f"{item['id']}  week={item['week']}  mode={item['mode']}  {item['title']}")
+        for item in items:
+            print(f"{item['id']}  week={item['week']}  mode={item['mode']}  {item['title']}")
     return 0
 
 
 def _resolve_scenario(root: Path, scenario_id: str) -> tuple[dict[str, Any], Path]:
-    path = fixture_scenario_path(root)
+    path = fixture_scenario_path(root) if scenario_id == 'iam-boundary' else scenario_paths(root).get(scenario_id)
+    if path is None:
+        raise learn_session.SessionError(f"unknown scenario id {scenario_id!r}; run 'bin/labs learn list'")
     try:
         scenario = learn_schema.load_scenario(path)
     except learn_schema.ScenarioError as exc:
         raise learn_session.SessionError(str(exc))
-    if scenario['id'] != scenario_id:
-        raise learn_session.SessionError(f"unknown scenario id {scenario_id!r}; run 'bin/labs learn list'")
     return scenario, path
 
 
@@ -371,7 +382,19 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                     learn_session.append_event(directory, session, 'operation_requested', current,
                                                {'operation': operation, 'offline': True}, 'fixture')
                     try:
-                        stdout, stderr, provenance, meta_extra = learn_adapters.run_adapter(operation, scenario)
+                        selection_events = learn_session.replay_events(directory)
+                        selected_evidence = next((event.get('payload', {}).get('option_id')
+                                                  for event in reversed(selection_events)
+                                                  if event.get('type') == 'choice_recorded'
+                                                  and event.get('step') == 'select_evidence'), None)
+                        selected_perturbation = next((event.get('payload', {}).get('option_id')
+                                                      for event in reversed(selection_events)
+                                                      if event.get('type') == 'choice_recorded'
+                                                      and event.get('step') == 'perturbation'), None)
+                        stdout, stderr, provenance, meta_extra = learn_adapters.run_adapter(
+                            operation, scenario,
+                            evidence_choice=selected_evidence,
+                            perturbation_choice=selected_perturbation)
                         _, redacted = learn_session.redact(stdout)
                         event_id = str(uuid.uuid4())
                         evidence_refs = learn_session.save_evidence(directory, event_id, operation,
