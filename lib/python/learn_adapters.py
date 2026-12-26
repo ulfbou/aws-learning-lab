@@ -26,7 +26,7 @@ def run_adapter(operation: str, scenario: dict[str, Any]) -> tuple[str, str, str
     if operation == 'iam_evaluate':
         results = iam_eval.run_scenario(fixture)
         stdout = iam_eval.format_report(fixture, results)
-        return stdout, '', 'aws_simulated', {'operation': operation, 'fixture': fixture.get('name', 'curated-iam-boundary')}
+        return stdout, '', 'derived', {'operation': operation, 'fixture': fixture.get('name', 'curated-iam-boundary')}
     if operation in ('identity_match', 'boundary_match'):
         exp = fixture['experiments'][0]
         who = fixture['principals'][exp['principal']]
@@ -37,23 +37,22 @@ def run_adapter(operation: str, scenario: dict[str, Any]) -> tuple[str, str, str
         for name in names:
             policy = fixture['policies'][name]
             lines.append(json.dumps(policy, indent=2, sort_keys=True))
-        result = iam_eval.evaluate(fixture, exp)
-        lines.append(f'Model decision: {result["decision"]} ({result["decided_by"]})')
-        lines.append('Evidence class: FIXTURE/derived; this is not an AWS observation.')
+        lines.append('Evidence class: FIXTURE; this is not an AWS observation or a complete authorization decision.')
         return '\n'.join(lines) + '\n', '', 'fixture', {'operation': operation}
-    if operation == 'iam_perturbation':
+    if operation in ('iam_perturbation', 'iam_perturbation_resource'):
         perturbed = copy.deepcopy(fixture)
-        principal = perturbed['principals']['deploy-role']
-        principal.pop('boundary', None)
-        exp = perturbed['experiments'][0]
-        perturbed_exp = copy.deepcopy(exp)
-        perturbed_exp['expect'] = iam_eval.evaluate(perturbed, perturbed_exp)['decision']
-        # Replace the expectation so the deterministic perturbation report is based on the actual model result.
-        perturbed['experiments'][0] = perturbed_exp
+        exp = fixture['experiments'][0]
+        perturbed_exp = perturbed['experiments'][0]
+        if operation == 'iam_perturbation':
+            perturbed['principals'][exp['principal']].pop('boundary', None)
+            change = 'remove the permissions boundary'
+        else:
+            perturbed_exp['resource'] = 'arn:aws:s3:::team-artifacts/public/report.txt'
+            change = 'request an object outside the denied prefix'
         result = iam_eval.evaluate(perturbed, perturbed_exp)
         baseline = iam_eval.evaluate(fixture, exp)
         stdout = '\n'.join([
-            'Controlled perturbation: remove the permissions boundary.',
+            f'Controlled perturbation: {change}.',
             f'Baseline decision: {baseline["decision"]} ({baseline["decided_by"]})',
             f'Perturbed decision: {result["decision"]} ({result["decided_by"]})',
             'What remains unknown: live identity policies, account boundaries, conditions, bucket policy and SCP visibility.',

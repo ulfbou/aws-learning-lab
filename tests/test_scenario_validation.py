@@ -1,4 +1,4 @@
-"""Focused acceptance tests for the offline Interactive Investigation CLI Phase 1."""
+"""Scenario validation and offline interactive investigation behavior."""
 from __future__ import annotations
 
 import json
@@ -21,6 +21,35 @@ FIXTURE = REPO_ROOT / 'tests' / 'fixtures' / 'interactive' / 'iam-boundary.yaml'
 
 def learn(*args, env=None, input_text=None):
     return run_tool('labs', 'learn', *map(str, args), env=env, cwd=REPO_ROOT)
+
+
+def test_shared_aliases_are_accepted_but_recursive_aliases_are_rejected():
+    shared = {'prompt': 'safe shared value'}
+    container = {'first': shared, 'second': shared}
+    learn_schema._reject_interpolation('observe_brief', container)
+
+    recursive = []
+    recursive.append(recursive)
+    with pytest.raises(learn_schema.ScenarioError, match='recursive structure'):
+        learn_schema._reject_interpolation('observe_brief', recursive)
+
+    with pytest.raises(learn_schema.ScenarioError, match='unsafe variable interpolation'):
+        learn_schema._reject_interpolation('observe_brief', '${unsafe}')
+
+
+def test_malformed_yaml_and_schema_shapes_raise_actionable_scenario_errors(tmp_path):
+    malformed = tmp_path / 'malformed.yaml'
+    malformed.write_text('steps: [unterminated', encoding='utf-8')
+    with pytest.raises(learn_schema.ScenarioError, match='malformed YAML'):
+        learn_schema.load_scenario(malformed)
+
+    for broken in (
+        {'steps': [], 'id': 'bad'},
+        ['not', 'a', 'mapping'],
+        {1: 'non-string key'},
+    ):
+        with pytest.raises(learn_schema.ScenarioError):
+            learn_schema.validate_scenario(broken)
 
 
 def test_fixture_loads_and_is_duplicate_key_safe():
@@ -90,7 +119,7 @@ def test_offline_adapter_uses_existing_iam_evaluator():
     stdout, stderr, provenance, _ = learn_adapters.run_adapter('iam_evaluate', scenario)
     assert 'SIMULATED' in stdout
     assert stderr == ''
-    assert provenance == 'aws_simulated'
+    assert provenance == 'derived'
 
 
 def test_perturbation_changes_boundary_result():
@@ -116,6 +145,7 @@ def run_complete_session(tmp_path):
     inputs = '\n'.join([
         'boundary', 'boundary-explicit', 'simulator',
         'The boundary is the strongest current explanation; identity may also need inspection.',
+        'remove-boundary',
         'Remove the boundary and the request becomes allowed in the fixture.',
         'simulate-request',
         'It checks the exact policy layers and avoids guessing; it cannot prove live authorization.',
@@ -182,7 +212,7 @@ def test_status_json_resume_and_corrupt_trailing_record(tmp_path):
         (directory / 'events.jsonl').read_text(encoding='utf-8') + '{truncated', encoding='utf-8')
     resume = learn('resume', session_id, env=env)
     assert resume.returncode == 2
-    assert 'truncated trailing event record' in resume.stderr
+    assert 'corrupted trailing event record' in resume.stderr
     assert (directory / 'events.truncated.jsonl').is_file()
 
 

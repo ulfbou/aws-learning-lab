@@ -29,3 +29,6 @@ No AWS resources created. Remove local scratch files only after preserving relev
 
 ## Findings
 No execution evidence is included. Status remains `draft`.
+
+## Offline interactive variant
+The [interactive investigation](../../README.md#tools) uses a curated fixture and local model; it does not invoke the AWS IAM Policy Simulator or establish live authorization.

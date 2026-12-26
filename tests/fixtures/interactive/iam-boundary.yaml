@@ -98,9 +98,24 @@ steps:
     prompt: Revise your hypothesis. State which evidence changed it and one result that would falsify your revised explanation.
     next: perturbation
   perturbation:
+    kind: choice
+    prompt: Choose one controlled fixture change and predict what it will reveal.
+    options:
+      - id: remove-boundary
+        label: Remove the boundary while keeping the request unchanged.
+        next: perturb_remove_boundary
+      - id: change-resource
+        label: Keep the boundary but request an object outside its denied prefix.
+        next: perturb_change_resource
+  perturb_remove_boundary:
     kind: operation
     operation: iam_perturbation
-    prompt: "Controlled perturbation: remove the boundary and rerun the same request."
+    prompt: Re-evaluate the same request without the boundary.
+    next: perturbation_reflection
+  perturb_change_resource:
+    kind: operation
+    operation: iam_perturbation_resource
+    prompt: Re-evaluate the request for a public-prefix object with the boundary unchanged.
     next: perturbation_reflection
   perturbation_reflection:
     kind: reflection

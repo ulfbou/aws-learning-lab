@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,13 @@ def _resolve_scenario(root: Path, scenario_id: str) -> tuple[dict[str, Any], Pat
     return scenario, path
 
 
+def _session_scenario(root: Path, session: dict[str, Any]) -> dict[str, Any]:
+    scenario, path = _resolve_scenario(root, session['scenario_id'])
+    if learn_session.scenario_digest(path) != session.get('scenario_digest'):
+        raise learn_session.SessionError('scenario has changed since this session started; cannot safely resume or report')
+    return scenario
+
+
 def _print_status(directory: Path) -> int:
     try:
         session, events = learn_session.load_session(directory)
@@ -110,7 +118,7 @@ def command_report(root: Path, args: argparse.Namespace) -> int:
     try:
         directory = learn_session.resolve_session(root, args.session_id)
         session, events = learn_session.load_session(directory)
-        scenario, _ = _resolve_scenario(root, session['scenario_id'])
+        scenario = _session_scenario(root, session)
     except (learn_session.SessionError, learn_schema.ScenarioError) as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         return 2
@@ -159,6 +167,36 @@ def _show_interactive_help() -> None:
     print('Controls: help, back, evidence, status, save, quit. Back does not undo revealed evidence.')
 
 
+def _show_evidence(directory: Path) -> None:
+    viewed = [event for event in learn_session.replay_events(directory) if event.get('type') == 'evidence_viewed']
+    if not viewed:
+        print('No evidence has been revealed yet.')
+        return
+    evidence_dir = (directory / 'evidence').resolve()
+    for event in viewed:
+        refs = event.get('evidence_refs', [])
+        if len(refs) != 3:
+            raise learn_session.SessionError('recorded evidence references are incomplete')
+        paths = [(directory / ref).resolve() for ref in refs]
+        if any(path.parent != evidence_dir or not path.is_file() for path in paths):
+            raise learn_session.SessionError('recorded evidence is missing or outside the evidence directory')
+        try:
+            metadata = json.loads(paths[2].read_text(encoding='utf-8'))
+            output = paths[0].read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise learn_session.SessionError(f'cannot read recorded evidence: {exc}') from exc
+        stdout_bytes = paths[0].read_bytes()
+        stderr_bytes = paths[1].read_bytes()
+        if metadata.get('stdout_sha256') != learn_session.sha256_bytes(stdout_bytes):
+            raise learn_session.SessionError('recorded stdout SHA-256 does not match the evidence file')
+        if metadata.get('stderr_sha256') != learn_session.sha256_bytes(stderr_bytes):
+            raise learn_session.SessionError('recorded stderr SHA-256 does not match the evidence file')
+        print(f"Evidence: {event['step']} provenance={event['provenance']} timestamp={event['timestamp']}")
+        print(output)
+        for limitation in metadata.get('limitations', []):
+            print(f'Limitation: {limitation}')
+
+
 def _prompt_control(prompt: str) -> str:
     try:
         return input(prompt).strip()
@@ -168,8 +206,44 @@ def _prompt_control(prompt: str) -> str:
 
 def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> int:
     session, events = learn_session.load_session(directory)
+    uncertain = learn_session.mark_unresolved_aws_operations(directory, session)
+    if uncertain:
+        operations = ', '.join(f"{item['step']}:{item['operation']}" for item in uncertain)
+        print(f'ERROR: AWS operation outcome is uncertain; reconcile before retrying: {operations}', file=sys.stderr)
+        return 2
     steps = scenario['steps']
     current = session['current_step']
+    if session['status'] == 'completed':
+        print('Session is already complete; use report to review it.')
+        return 0
+    pending = None
+    for event in reversed(events):
+        if event.get('type') == 'step_advanced' or (event.get('type') == 'session_paused'
+                                                     and event.get('payload', {}).get('reset')):
+            break
+        if event.get('step') == current and event.get('type') in (
+                'choice_recorded', 'prediction_committed', 'reflection_recorded'):
+            pending = event
+            break
+    if pending:
+        last = pending
+        step = steps[current]
+        if last['type'] in ('choice_recorded', 'prediction_committed'):
+            option = next((item for item in step.get('options', [])
+                           if item['id'] == last['payload'].get('option_id')), None)
+            if option is None:
+                raise learn_session.SessionError('recorded choice does not match the scenario')
+            target = option['next']
+            learn_session.append_event(directory, session, 'step_advanced', current,
+                                       {'from': current, 'to': target, 'branch': option['id']}, 'derived')
+            learn_session.update_checkpoint(directory, session, 'in_progress', target)
+            current = target
+        elif last['type'] == 'reflection_recorded':
+            target = step['next']
+            learn_session.append_event(directory, session, 'step_advanced', current,
+                                       {'from': current, 'to': target}, 'derived')
+            learn_session.update_checkpoint(directory, session, 'in_progress', target)
+            current = target
     visited: list[str] = []
     try:
         while True:
@@ -181,13 +255,27 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                 for option in step['options']:
                     print(f"  {option['id']}: {option['label']}")
                 answer = _prompt_control('Choice (or help/back/evidence/status/save/quit): ').strip()
+                navigated_back = False
                 while answer in ('help', 'back', 'evidence', 'status', 'save', 'quit'):
                     if answer == 'help':
                         _show_interactive_help()
                     elif answer == 'back':
-                        print('Back is not available before a fixed branch has been committed; it cannot undo revealed evidence.')
+                        print('Back is available only where no committed evidence or external action would be undone.')
+                        if any(e.get('type') == 'operation_requested' or e.get('type') == 'evidence_viewed'
+                               for e in learn_session.replay_events(directory)):
+                            print('Back refused: evidence or an operation at this branch is already committed.')
+                        elif not visited:
+                            print('Nothing reversible is available at this step.')
+                        else:
+                            target = visited.pop()
+                            learn_session.append_event(directory, session, 'step_advanced', current,
+                                                       {'from': current, 'to': target, 'back': True}, 'derived')
+                            learn_session.update_checkpoint(directory, session, 'in_progress', target)
+                            current = target
+                            navigated_back = True
+                            break
                     elif answer == 'evidence':
-                        print('No evidence has been revealed until an evidence or operation step completes.')
+                        _show_evidence(directory)
                     elif answer == 'status':
                         _print_status(directory)
                     elif answer == 'save':
@@ -202,6 +290,8 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                         print('Session paused and resumable.')
                         return 0
                     answer = _prompt_control('Choice: ').strip()
+                if navigated_back:
+                    continue
                 option = next((o for o in step['options'] if o['id'] == answer), None)
                 if option is None:
                     print('Choose one of the listed option IDs.')
@@ -218,10 +308,14 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                 current = next_step
 
             elif kind == 'reflection':
-                answer = _prompt_control('Your explanation (or help/status/save/quit): ').strip()
-                while answer in ('help', 'status', 'save', 'quit'):
+                answer = _prompt_control('Your explanation (or help/back/evidence/status/save/quit): ').strip()
+                while answer in ('help', 'back', 'evidence', 'status', 'save', 'quit'):
                     if answer == 'help':
                         _show_interactive_help()
+                    elif answer == 'back':
+                        print('Back cannot undo a committed branch or revealed evidence.')
+                    elif answer == 'evidence':
+                        _show_evidence(directory)
                     elif answer == 'status':
                         _print_status(directory)
                     elif answer == 'save':
@@ -255,10 +349,23 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
             elif kind in ('operation', 'evidence'):
                 operation = step['operation']
                 events_before = learn_session.replay_events(directory)
-                already_completed = any(e.get('step') == current and e.get('type') == 'operation_completed'
-                                        and e.get('payload', {}).get('operation') == operation for e in events_before)
-                if already_completed:
-                    print('Offline operation already completed; using the recorded navigation to continue.')
+                reset_index = max((i for i, e in enumerate(events_before)
+                                   if e.get('type') == 'session_paused' and e.get('payload', {}).get('reset')),
+                                  default=-1)
+                current_events = events_before[reset_index + 1:]
+                completed = next((e for e in reversed(current_events)
+                                  if e.get('step') == current and e.get('type') == 'operation_completed'
+                                  and e.get('payload', {}).get('operation') == operation
+                                  and e.get('evidence_refs')
+                                  and all((directory / ref).is_file() for ref in e['evidence_refs'])), None)
+                if completed:
+                    evidence_refs = completed['evidence_refs']
+                    if not any(e.get('type') == 'evidence_viewed' and e.get('evidence_refs') == evidence_refs
+                               for e in current_events):
+                        learn_session.append_event(directory, session, 'evidence_viewed', current,
+                                                   {'operation': operation, 'recovered': True},
+                                                   completed['provenance'], evidence_refs)
+                    print('\n' + (directory / evidence_refs[0]).read_text(encoding='utf-8'))
                 else:
                     print(f'Running offline capability: {operation}')
                     learn_session.append_event(directory, session, 'operation_requested', current,
@@ -266,12 +373,13 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                     try:
                         stdout, stderr, provenance, meta_extra = learn_adapters.run_adapter(operation, scenario)
                         _, redacted = learn_session.redact(stdout)
-                        temp_event = learn_session.append_event(directory, session, 'operation_completed', current,
-                                                               {'operation': operation,
-                                                                'decision': meta_extra.get('baseline') or 'fixture-result'},
-                                                               provenance)
-                        evidence_refs = learn_session.save_evidence(directory, temp_event['event_id'], operation,
+                        event_id = str(uuid.uuid4())
+                        evidence_refs = learn_session.save_evidence(directory, event_id, operation,
                                                                    stdout, stderr, provenance, meta_extra)
+                        learn_session.append_event(directory, session, 'operation_completed', current,
+                                                   {'operation': operation,
+                                                    'decision': meta_extra.get('baseline') or 'fixture-result'},
+                                                   provenance, evidence_refs, event_id)
                         learn_session.append_event(directory, session, 'evidence_viewed', current,
                                                    {'operation': operation, 'redacted': redacted}, provenance,
                                                    evidence_refs)
@@ -319,8 +427,7 @@ def command_resume(root: Path, args: argparse.Namespace) -> int:
     try:
         directory = learn_session.resolve_session(root, args.session_id)
         session, _ = learn_session.load_session(directory)
-        scenario, _ = _resolve_scenario(root, session['scenario_id'])
-        learn_session.update_checkpoint(directory, session, 'in_progress', session['current_step'])
+        scenario = _session_scenario(root, session)
         print(f"Resuming session {session['session_id']} at {session['current_step']}")
         return run_interactive(root, directory, scenario)
     except learn_session.SessionError as exc:
