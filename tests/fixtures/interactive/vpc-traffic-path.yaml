@@ -1,0 +1,243 @@
+schema_version: 1
+id: vpc-traffic-path
+title: VPC Traffic Path - Private S3 Access
+week: 2
+objective: Distinguish routing, return-path, and endpoint effects for private service access.
+prerequisites:
+  - vpc-traffic-path-evaluation
+mode: offline
+cost_policy: zero
+capabilities:
+  - vpc_evaluate
+variables:
+  hypothesis:
+    type: choice
+    enum: [route, return-path, endpoint]
+steps:
+  observe_brief:
+    kind: choice
+    prompt: "A private application in two AZs cannot reliably reach S3. Which first hypothesis most discriminates the problem?"
+    options:
+      - id: route
+        label: A route or route-table association does not send traffic to S3.
+        next: predict_route
+      - id: return-path
+        label: A forward route exists, but a stateful or stateless return-path control fails.
+        next: predict_return
+      - id: endpoint
+        label: The service is reachable only through a missing or misconfigured endpoint.
+        next: predict_endpoint
+  predict_route:
+    kind: prediction
+    prompt: Commit a route-focused prediction and name the observation that would falsify it.
+    options:
+      - id: blackhole-route
+        label: The route table has a blackhole or missing S3 route.
+        next: select_evidence
+      - id: igw-default
+        label: The table sends S3 traffic through an unintended internet path.
+        next: select_evidence
+  predict_return:
+    kind: prediction
+    prompt: Commit a return-path prediction. Which control can explain forward delivery and return failure?
+    options:
+      - id: nacl-return
+        label: A network ACL omits the reply traffic needed for return delivery.
+        next: select_evidence
+      - id: sg-stateful
+        label: Security-group statefulness is the missing explanation.
+        next: select_evidence
+  predict_endpoint:
+    kind: prediction
+    prompt: Commit an endpoint prediction. What would distinguish gateway, interface, and no endpoint paths?
+    options:
+      - id: no-endpoint
+        label: The subnet has no endpoint route or usable endpoint DNS.
+        next: select_evidence
+      - id: endpoint-policy
+        label: The network path exists, but endpoint or bucket policy blocks it.
+        next: select_evidence
+  select_evidence:
+    kind: choice
+    prompt: Choose a meaningfully different evidence path.
+    options:
+      - id: route-table
+        label: Inspect route-table matches and blackhole targets.
+        next: evidence_route
+      - id: return-path
+        label: Inspect security-group and network-ACL return behavior.
+        next: evidence_return
+      - id: service-path
+        label: Compare endpoint, NAT, IGW, and no-customer-VPC outcomes.
+        next: evidence_service
+  evidence_route:
+    kind: evidence
+    operation: vpc_route_evidence
+    prompt: Route-table and longest-prefix evidence
+    next: reflection
+  evidence_return:
+    kind: evidence
+    operation: vpc_return_evidence
+    prompt: Stateless and stateful return-path evidence
+    next: reflection
+  evidence_service:
+    kind: evidence
+    operation: vpc_service_evidence
+    prompt: S3 service-connectivity evidence
+    next: reflection
+  reflection:
+    kind: reflection
+    prompt: Revise the hypothesis. Separate configuration evidence from proven packet reachability and name a falsifying observation.
+    next: perturbation
+  perturbation:
+    kind: choice
+    prompt: Choose a controlled perturbation and predict its consequence.
+    options:
+      - id: remove-nacl-return
+        label: Remove the NACL return-rule gap while keeping routes unchanged.
+        next: perturb_route
+      - id: remove-route
+        label: Replace the S3 route with a blackhole while keeping endpoint policy unchanged.
+        next: perturb_route
+  perturb_route:
+    kind: operation
+    operation: vpc_perturbation
+    prompt: Re-evaluate the controlled route and return-path variant.
+    next: perturbation_reflection
+  perturbation_reflection:
+    kind: reflection
+    prompt: Explain what changed, what stayed unchanged, and what the model cannot prove about real packet delivery.
+    next: transfer
+  transfer:
+    kind: transfer
+    prompt: "Unseen transfer: a private workload in a peering or Transit Gateway topology cannot reach S3. Select the next discriminating observation."
+    options:
+      - id: route-associations
+        label: Inspect route propagation, longest-prefix matches, and TGW route-table associations.
+        next: transfer_reflection
+      - id: endpoint-policy
+        label: Inspect endpoint, bucket, and IAM policy layers without assuming topology is the cause.
+        next: transfer_reflection
+      - id: packet-capture
+        label: Test a controlled packet capture or live reachability observation after authorization.
+        next: transfer_reflection
+  transfer_reflection:
+    kind: reflection
+    prompt: Explain why your selected observation discriminates this transfer and name its evidence limitation.
+    next: end
+  end:
+    kind: end
+    prompt: Review the VPC investigation record before completion.
+completion:
+  report_title: VPC traffic-path investigation complete
+  summary: This was an offline documented-behavior and fixture investigation. Completion does not prove live reachability.
+fixture:
+  name: curated-vpc-traffic-path
+  limitations:
+    - The model is simulated documented AWS behavior, not an AWS observation.
+    - Peering, Transit Gateway, IPv6, endpoint far sides, and live packet delivery are not modeled.
+    - Route configuration evidence alone does not prove packet delivery.
+  vpc:
+    name: curated-two-az-private-app
+    network:
+      vpc_cidr: 10.20.0.0/16
+      subnets:
+        subnet-a:
+          cidr: 10.20.1.0/24
+          route_table: rtb-private
+          nacl: acl-private
+        subnet-b:
+          cidr: 10.20.2.0/24
+          route_table: rtb-private
+          nacl: acl-private
+        subnet-nat:
+          cidr: 10.20.10.0/24
+          route_table: rtb-public
+          nacl: acl-public
+      route_tables:
+        rtb-private:
+          - dest: 10.20.0.0/16
+            target: local
+            source: local
+          - dest: 0.0.0.0/0
+            target: nat-1
+        rtb-public:
+          - dest: 10.20.0.0/16
+            target: local
+            source: local
+          - dest: 0.0.0.0/0
+            target: igw-1
+      nat_gateways:
+        nat-1:
+          subnet: subnet-nat
+      nacls:
+        acl-private:
+          inbound:
+            - rule: 100
+              protocol: tcp
+              from: 443
+              to: 443
+              cidr: 10.20.0.0/16
+              action: allow
+            - rule: 110
+              protocol: tcp
+              from: 49152
+              to: 49152
+              cidr: 0.0.0.0/0
+              action: allow
+          outbound:
+            - rule: 100
+              protocol: tcp
+              from: 443
+              to: 443
+              cidr: 0.0.0.0/0
+              action: allow
+        acl-public:
+          inbound:
+            - rule: 100
+              protocol: '-1'
+              cidr: 0.0.0.0/0
+              action: allow
+          outbound:
+            - rule: 100
+              protocol: '-1'
+              cidr: 0.0.0.0/0
+              action: allow
+      security_groups:
+        sg-app:
+          inbound:
+            - protocol: tcp
+              from: 443
+              to: 443
+              cidr: 10.20.0.0/16
+          outbound:
+            - protocol: '-1'
+              cidr: 0.0.0.0/0
+      instances:
+        app-a:
+          subnet: subnet-a
+          ip: 10.20.1.10
+          security_groups: [sg-app]
+        app-b:
+          subnet: subnet-b
+          ip: 10.20.2.10
+          security_groups: [sg-app]
+    experiments:
+      - id: P1
+        question: Can app-a reach S3 by the private NAT route?
+        flow:
+          src: app-a
+          dst: internet:198.51.100.7
+          protocol: tcp
+          port: 443
+        expect: established
+        why: The private route reaches NAT and the NAT subnet has an IGW route in this model.
+      - id: P2
+        question: Can app-b reach app-a on 443 across two subnets?
+        flow:
+          src: app-b
+          dst: app-a
+          protocol: tcp
+          port: 443
+        expect: return-blocked
+        why: The route and forward SG/NACL rules permit delivery, but the app subnet lacks the reply-port outbound NACL rule.

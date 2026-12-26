@@ -1,0 +1,321 @@
+schema_version: 1
+id: s3-private-access
+title: Cross-Week S3 Private Access
+week: 2
+objective: Combine private network path, endpoint policy, IAM, and bucket policy evidence to choose a cost-conscious architecture.
+prerequisites:
+  - vpc-traffic-path-evaluation
+  - iam-evaluation-layers
+mode: offline
+cost_policy: zero
+capabilities:
+  - iam_evaluate
+  - endpoint_evaluate
+variables:
+  architecture:
+    type: choice
+    enum: [gateway-endpoint, interface-endpoint, nat-egress]
+steps:
+  observe_brief:
+    kind: choice
+    prompt: "An isolated application must retrieve objects from S3 without general internet egress. Which architectural choice is the strongest first hypothesis?"
+    options:
+      - id: gateway
+        label: Use a gateway endpoint for S3 and keep route tables specific.
+        next: predict_gateway
+      - id: interface
+        label: Use an interface endpoint despite the cost and DNS trade-off.
+        next: predict_interface
+      - id: nat
+        label: Use NAT and accept general internet egress plus cost.
+        next: predict_nat
+  predict_gateway:
+    kind: prediction
+    prompt: Commit a gateway-endpoint prediction and identify the first additional control that could block it.
+    options:
+      - id: endpoint-policy
+        label: Endpoint policy or bucket policy may deny the exact request.
+        next: select_evidence
+      - id: route-table
+        label: Route-table prefix-list association may be absent.
+        next: select_evidence
+  predict_interface:
+    kind: prediction
+    prompt: Commit an interface-endpoint prediction and identify the first discriminating configuration.
+    options:
+      - id: private-dns
+        label: Private DNS and endpoint security groups determine whether the service name resolves and is reachable.
+        next: select_evidence
+      - id: iam-layer
+        label: IAM or bucket policy determines authorization after network reachability.
+        next: select_evidence
+  predict_nat:
+    kind: prediction
+    prompt: Commit a NAT prediction and explain how it differs from private S3 access.
+    options:
+      - id: general-egress
+        label: It can work, but adds internet egress and per-GB cost.
+        next: select_evidence
+      - id: endpoint-policy
+        label: Endpoint policy is irrelevant when traffic leaves through NAT.
+        next: select_evidence
+  select_evidence:
+    kind: choice
+    prompt: Choose one observation that separates network path from authorization.
+    options:
+      - id: route-endpoint
+        label: Inspect the route table and endpoint resolution.
+        next: evidence_endpoint
+      - id: iam-simulation
+        label: Inspect the exact role and bucket-policy authorization result.
+        next: evidence_iam
+      - id: cost-tradeoff
+        label: Compare gateway, interface, NAT, and no-customer-VPC cost characteristics.
+        next: evidence_cost
+  evidence_endpoint:
+    kind: evidence
+    operation: endpoint_evaluate
+    prompt: Curated private-S3 path evidence
+    next: cross_from_endpoint
+  cross_from_endpoint:
+    kind: choice
+    prompt: Choose the next cross-layer observation after network reachability.
+    options:
+      - id: inspect-iam
+        label: Inspect the exact role and bucket-policy authorization result.
+        next: evidence_iam
+      - id: compare-cost
+        label: Compare endpoint and NAT cost and isolation trade-offs before authorization.
+        next: evidence_cost
+  evidence_iam:
+    kind: operation
+    operation: iam_evaluate
+    prompt: Curated IAM and bucket-policy evidence
+    next: cross_after_iam
+  cross_after_iam:
+    kind: choice
+    prompt: Choose the required next cross-layer observation after IAM and bucket-policy evidence.
+    options:
+      - id: inspect-network
+        label: Inspect the endpoint and route evidence for a second cross-layer check.
+        next: evidence_endpoint_after_iam
+      - id: compare-cost
+        label: Inspect cost and isolation evidence, then add network reachability.
+        next: evidence_cost_after_iam
+  evidence_endpoint_after_iam:
+    kind: evidence
+    operation: endpoint_evaluate
+    prompt: Network and endpoint evidence after the authorization result
+    next: reflection
+  evidence_cost_after_iam:
+    kind: evidence
+    operation: cost_evidence
+    prompt: Cost evidence after IAM and bucket-policy authorization
+    next: evidence_endpoint_after_cost
+  evidence_endpoint_after_cost:
+    kind: evidence
+    operation: endpoint_evaluate
+    prompt: Network reachability evidence after cost context
+    next: evidence_iam_after_cost
+  evidence_cost:
+    kind: evidence
+    operation: cost_evidence
+    prompt: Cost and isolation trade-off evidence
+    next: cross_after_cost
+  cross_after_cost:
+    kind: choice
+    prompt: Choose the remaining cross-layer observation after cost and isolation evidence.
+    options:
+      - id: inspect-iam
+        label: Inspect IAM and bucket-policy authorization.
+        next: evidence_iam_after_cost
+      - id: inspect-network
+        label: Inspect network reachability, then IAM and bucket-policy authorization.
+        next: evidence_endpoint_after_cost
+  evidence_iam_after_cost:
+    kind: operation
+    operation: iam_evaluate
+    prompt: IAM and bucket-policy evidence after cost and isolation evidence
+    next: evidence_endpoint_after_iam
+  reflection:
+    kind: reflection
+    prompt: Revise the architectural explanation. State whether path reachability, endpoint policy, identity policy, or bucket policy changed the conclusion.
+    next: perturbation
+  perturbation:
+    kind: choice
+    prompt: Apply one controlled isolation or cost constraint and predict the outcome.
+    options:
+      - id: require-source-vpce
+        label: Require the request to arrive through a specific gateway endpoint.
+        next: perturb_endpoint_policy
+      - id: remove-gateway-route
+        label: Remove the gateway-endpoint route and keep IAM unchanged.
+        next: perturb_gateway_route
+  perturb_endpoint_policy:
+    kind: operation
+    operation: endpoint_policy_perturbation
+    prompt: Re-evaluate private S3 access under a bucket-source-VPCE constraint.
+    next: perturbation_reflection
+  perturb_gateway_route:
+    kind: operation
+    operation: route_perturbation
+    prompt: Re-evaluate private S3 access after removing the gateway route.
+    next: perturbation_reflection
+  perturbation_reflection:
+    kind: reflection
+    prompt: Explain what the perturbation changed and separate network reachability from authorization and cost consequences.
+    next: transfer
+  transfer:
+    kind: transfer
+    prompt: "Unseen transfer: the same isolation requirement applies to a new AWS service for which only an interface endpoint exists. Select the next observation."
+    options:
+      - id: dns-sg
+        label: Verify private DNS, endpoint subnet, and endpoint security-group reachability.
+        next: transfer_reflection
+      - id: endpoint-iam
+        label: Inspect endpoint policy and service authorization together; do not infer IAM from DNS.
+        next: transfer_reflection
+      - id: cost-model
+        label: Compare interface endpoint hourly and per-GB costs against the alternative.
+        next: transfer_reflection
+  transfer_reflection:
+    kind: reflection
+    prompt: Identify the next discriminating test and name one unknown that would require live or separately documented evidence.
+    next: end
+  end:
+    kind: end
+    prompt: Review the cross-week investigation record before completion.
+completion:
+  report_title: Cross-week S3 private access investigation complete
+  summary: This offline investigation combines route, endpoint, IAM, bucket-policy, and cost reasoning. It does not prove live access.
+fixture:
+  name: curated-s3-private-access
+  limitations:
+    - Offline endpoint and IAM results are modeled behavior, not AWS observations.
+    - Live account, SCP, session-policy, conditions, and bucket-blocking details are unknown.
+    - Cost numbers are qualitative; account and usage-specific pricing requires a separately documented assessment.
+  iam:
+    policies:
+      app-read:
+        Statement:
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: arn:aws:s3:::app-data/*
+      bucket-read:
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::111122223333:role/app
+            Action: s3:GetObject
+            Resource: arn:aws:s3:::app-data/*
+      bucket-deny:
+        Statement:
+          - Effect: Deny
+            Principal:
+              AWS: arn:aws:iam::111122223333:role/app
+            Action: s3:GetObject
+            Resource: arn:aws:s3:::restricted-app-data/*
+    principals:
+      app:
+        type: role-session
+        arn: arn:aws:sts::111122223333:assumed-role/app/session
+        role_arn: arn:aws:iam::111122223333:role/app
+        identity: [app-read]
+    experiments:
+      - id: private-read
+        question: Is the exact S3 GetObject request allowed by the modeled role and bucket policy?
+        principal: app
+        action: s3:GetObject
+        resource: arn:aws:s3:::app-data/reports/q1.csv
+        resource_policy: bucket-read
+        expect: allowed
+        why: The identity and resource policy both allow the exact principal and resource.
+      - id: restricted-deny
+        question: Does a network-capable request become an explicit bucket-policy deny for a restricted object?
+        principal: app
+        action: s3:GetObject
+        resource: arn:aws:s3:::restricted-app-data/reports/q1.csv
+        resource_policy: bucket-deny
+        expect: explicitDeny
+        why: The exact resource prefix is denied by the bucket policy even though the network path may be available.
+  endpoint:
+    name: curated-s3-gateway-and-nat
+    vpc:
+      region: eu-north-1
+      dns_support: true
+      dns_hostnames: true
+    subnets:
+      isolated:
+        route_table: rtb-isolated
+      gateway:
+        route_table: rtb-gateway
+      nat:
+        route_table: rtb-nat
+    route_tables:
+      rtb-isolated:
+        - dest: 10.20.0.0/16
+          target: local
+          source: local
+      rtb-gateway:
+        - dest: 10.20.0.0/16
+          target: local
+          source: local
+        - dest: pl:s3
+          target: vpce-gw-s3
+      rtb-nat:
+        - dest: 10.20.0.0/16
+          target: local
+          source: local
+        - dest: 0.0.0.0/0
+          target: nat-1
+    clients:
+      app-isolated:
+        subnet: isolated
+        ip: 10.20.1.10
+      app-gateway:
+        subnet: gateway
+        ip: 10.20.2.10
+      app-nat:
+        subnet: nat
+        ip: 10.20.3.10
+    policies: {}
+    gateway_endpoints:
+      vpce-gw-s3:
+        service: s3
+        policy: null
+    interface_endpoints: {}
+    security_groups: {}
+    buckets:
+      app-data:
+        region: eu-north-1
+    experiments:
+      - id: isolated
+        question: Is S3 reachable from the isolated subnet?
+        client: app-isolated
+        service: s3
+        action: s3:GetObject
+        resource: arn:aws:s3:::app-data/reports/q1.csv
+        expect_path: none
+        expect_outcome: no-path
+        why: The isolated route table has no gateway endpoint, NAT, or IGW route.
+        bucket: app-data
+      - id: gateway
+        question: Is S3 reachable from the gateway-endpoint subnet?
+        client: app-gateway
+        service: s3
+        action: s3:GetObject
+        resource: arn:aws:s3:::app-data/reports/q1.csv
+        expect_path: gateway-endpoint
+        expect_outcome: reachable
+        why: The route table has a regional S3 prefix-list route to the gateway endpoint.
+        bucket: app-data
+      - id: nat
+        question: Is S3 reachable through NAT before a bucket SourceVpce restriction is added?
+        client: app-nat
+        service: s3
+        action: s3:GetObject
+        resource: arn:aws:s3:::app-data/reports/q1.csv
+        expect_path: nat-internet
+        expect_outcome: reachable
+        why: The NAT route provides general internet egress; the baseline bucket has no SourceVpce restriction.
+        bucket: app-data

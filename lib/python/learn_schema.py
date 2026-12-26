@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 import yaml
 
-REGISTERED_CAPABILITIES = frozenset({'iam_evaluate'})
+REGISTERED_CAPABILITIES = frozenset({'iam_evaluate', 'vpc_evaluate', 'endpoint_evaluate'})
 SCHEMA_KEYS = {'schema_version', 'id', 'title', 'week', 'objective', 'prerequisites', 'mode',
                'cost_policy', 'capabilities', 'variables', 'steps', 'completion', 'fixture'}
 VARIABLE_TYPES = {'string', 'integer', 'boolean', 'choice'}
@@ -135,9 +135,15 @@ def validate_scenario(data: Any) -> None:
         if kind in ('operation', 'evidence'):
             operation = step.get('operation')
             if operation not in ('iam_evaluate', 'identity_match', 'boundary_match', 'iam_perturbation',
-                                 'iam_perturbation_resource'):
+                                 'iam_perturbation_resource', 'vpc_evaluate', 'vpc_perturbation',
+                                 'vpc_route_evidence', 'vpc_return_evidence', 'vpc_service_evidence',
+                                 'endpoint_evaluate', 'endpoint_perturbation',
+                                 'endpoint_policy_perturbation', 'route_perturbation', 'cost_evidence'):
                 raise ScenarioError(f'step {step_id!r} has unregistered operation {operation!r}')
-            if kind == 'evidence' and operation not in ('identity_match', 'boundary_match'):
+            if kind == 'evidence' and operation not in ('identity_match', 'boundary_match',
+                                                        'vpc_evaluate', 'vpc_route_evidence',
+                                                        'vpc_return_evidence', 'vpc_service_evidence',
+                                                        'endpoint_evaluate', 'cost_evidence'):
                 raise ScenarioError(f'evidence step {step_id!r} has unsupported evidence operation')
         if kind in ('choice', 'prediction', 'transfer'):
             if set(step) - STEP_KEYS or 'next' in step:
@@ -233,11 +239,15 @@ def _validate_graph(steps: dict[str, Any]) -> None:
             stack.append(step['next'])
         for option in step.get('options', []):
             stack.append(option['next'])
-    required = {'predict_boundary', 'predict_identity', 'predict_resource', 'reflection',
-                'perturbation', 'transfer', 'end'}
-    missing = required - reachable
+    kinds = {steps[step_id].get('kind') for step_id in reachable}
+    required_kinds = {'prediction', 'reflection', 'transfer', 'end'}
+    missing = required_kinds - kinds
     if missing:
-        raise ScenarioError(f'unreachable required steps: {sorted(missing)}')
+        raise ScenarioError(f'unreachable required step kinds: {sorted(missing)}')
+    if not any(steps[step_id].get('kind') in ('choice', 'operation', 'evidence')
+               and step_id not in ('observe_brief', 'transfer')
+               for step_id in reachable):
+        raise ScenarioError('unreachable required perturbation or investigation step')
 
     path_counts = {}
     def visit(step_id: str, active: set[str]) -> None:

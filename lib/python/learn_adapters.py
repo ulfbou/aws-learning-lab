@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import iam_eval
+import vpc_path
+import endpoint_path
 
 
 class AdapterError(Exception):
@@ -20,7 +22,115 @@ def _fixture(scenario: dict[str, Any]) -> dict[str, Any]:
     return fixture
 
 
-def run_adapter(operation: str, scenario: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+def run_adapter(operation: str, scenario: dict[str, Any], *, evidence_choice: str | None = None,
+                perturbation_choice: str | None = None) -> tuple[str, str, str, dict[str, Any]]:
+    if operation in ('vpc_route_evidence', 'vpc_return_evidence', 'vpc_service_evidence'):
+        net = scenario.get('fixture', {}).get('vpc')
+        if not isinstance(net, dict):
+            raise AdapterError('scenario fixture is missing its vpc mapping')
+        vpc_path.validate_scenario(net)
+        results = vpc_path.run_scenario(net)
+        if operation == 'vpc_route_evidence':
+            lines = ['Evidence path: ROUTING', 'Longest-prefix and route-target observations:']
+            for table_name, routes in net['network']['route_tables'].items():
+                lines.append(f'  {table_name}:')
+                lines += [f'    {route["dest"]} -> {route["target"]} (source={route.get("source", "static")})'
+                          for route in routes]
+            lines.append('Evidence class: FIXTURE route configuration; no live packet delivery is proven.')
+            stdout = '\n'.join(lines) + '\n'
+        elif operation == 'vpc_return_evidence':
+            lines = ['Evidence path: RETURN-PATH CONTROLS', 'NACL and SG/connection-tracking observations:']
+            for result in results:
+                lines.append(f'  [{result["id"]}] {result["outcome"]}')
+                for step in result['forward'] + result['return']:
+                    lines.append(f'    {step["decision"]:<5} {step["check"]}: {step["detail"]}')
+            lines.append('Evidence class: DERIVED VPC model; SG statefulness and NACL statelessness are modeled only.')
+            stdout = '\n'.join(lines) + '\n'
+        else:
+            private_routes = net['network']['route_tables']['rtb-private']
+            nat_routes = net['network']['nat_gateways']
+            lines = ['Evidence path: SERVICE CONNECTIVITY',
+                     '  S3 prefix-list/gateway endpoint route: absent in the curated private tables.',
+                     '  Interface endpoint/DNS configuration: absent in this curated fixture.',
+                     '  NAT/IGW fallback: ' + ('present' if nat_routes else 'absent') + '.',
+                     '  Route targets: ' + ', '.join(f'{r["dest"]}->{r["target"]}' for r in private_routes),
+                     '  This distinguishes private endpoint vs general egress vs no customer-VPC path, but not live DNS or bucket policy.',
+                     'Evidence class: FIXTURE and documented-behavior model; not an AWS observation.']
+            stdout = '\n'.join(lines) + '\n'
+        return stdout, '', 'derived', {'operation': operation, 'evidence_choice': evidence_choice,
+                                       'fixture': net.get('name', 'curated-vpc-path')}
+    if operation in ('vpc_evaluate', 'vpc_perturbation'):
+        net = scenario.get('fixture', {}).get('vpc')
+        if not isinstance(net, dict):
+            raise AdapterError('scenario fixture is missing its vpc mapping')
+        vpc_path.validate_scenario(net)
+        baseline = vpc_path.run_scenario(net)
+        if operation == 'vpc_perturbation':
+            perturbed = copy.deepcopy(net)
+            if perturbation_choice == 'remove-nacl-return':
+                acl = perturbed['network']['nacls']['acl-private']['outbound']
+                acl.append({'rule': 105, 'protocol': 'tcp', 'from': 49152, 'to': 49152,
+                            'cidr': '0.0.0.0/0', 'action': 'allow'})
+                change = 'removed the outbound reply-port NACL gap while preserving routes and SG rules'
+            elif perturbation_choice == 'remove-route':
+                if perturbed['network'].get('route_tables', {}).get('rtb-private'):
+                    for route in perturbed['network']['route_tables']['rtb-private']:
+                        if route['dest'] == '0.0.0.0/0':
+                            route['target'] = 'blackhole'
+                            break
+                change = 'changed the private default route to a blackhole while preserving NACL and SG rules'
+            else:
+                raise AdapterError('vpc_perturbation requires remove-nacl-return or remove-route')
+            vpc_path.validate_scenario(perturbed)
+            perturbed_results = vpc_path.run_scenario(perturbed)
+            stdout = f'Controlled perturbation: {change}.\n'
+            stdout += 'Baseline: ' + ', '.join(f'{r["id"]}={r["outcome"]}' for r in baseline) + '\n'
+            stdout += 'Perturbed: ' + ', '.join(f'{r["id"]}={r["outcome"]}' for r in perturbed_results) + '\n'
+            stdout += vpc_path.format_report(perturbed, perturbed_results)
+        else:
+            stdout = vpc_path.format_report(net, baseline)
+        return stdout, '', 'derived', {'operation': operation, 'fixture': net.get('name', 'curated-vpc-path')}
+    if operation == 'cost_evidence':
+        endpoint = scenario.get('fixture', {}).get('endpoint')
+        if not isinstance(endpoint, dict):
+            raise AdapterError('scenario fixture is missing its endpoint mapping')
+        lines = ['Evidence path: COST AND ISOLATION TRADE-OFF',
+                 '  Gateway endpoint: no endpoint-hour charge in the documented model; route and policy controls still apply.',
+                 '  Interface endpoint: hourly and per-GB charges; private DNS and endpoint SG/DNS configuration apply.',
+                 '  NAT: hourly and per-GB charges; it provides general internet egress, not private-only service isolation.',
+                 '  No endpoint or NAT: no route means no service connectivity and no additional endpoint charge.',
+                 'Evidence class: QUALITATIVE documented-behavior cost note; account pricing is not verified.']
+        return '\n'.join(lines) + '\n', '', 'derived', {'operation': operation,
+                                                        'evidence_choice': evidence_choice,
+                                                        'fixture': endpoint.get('name', 'curated-private-access')}
+    if operation in ('endpoint_evaluate', 'endpoint_perturbation', 'endpoint_policy_perturbation', 'route_perturbation'):
+        endpoint = scenario.get('fixture', {}).get('endpoint')
+        if not isinstance(endpoint, dict):
+            raise AdapterError('scenario fixture is missing its endpoint mapping')
+        endpoint_path.validate(endpoint)
+        baseline = endpoint_path.run_scenario(endpoint)
+        if operation in ('endpoint_perturbation', 'endpoint_policy_perturbation', 'route_perturbation'):
+            perturbed = copy.deepcopy(endpoint)
+            if operation in ('endpoint_perturbation', 'endpoint_policy_perturbation') or perturbation_choice == 'require-source-vpce':
+                for bucket in perturbed.get('buckets', {}).values():
+                    bucket['require_vpce'] = 'vpce-gw-s3'
+                change = 'required the gateway endpoint in bucket policy conditions while preserving routes and IAM'
+            elif perturbation_choice == 'remove-gateway-route':
+                for routes in perturbed['route_tables'].values():
+                    perturbed_routes = [route for route in routes if not (route['dest'] == 'pl:s3')]
+                    routes[:] = perturbed_routes
+                change = 'removed the S3 prefix-list route while preserving IAM and bucket-policy conditions'
+            else:
+                raise AdapterError('cross-week perturbation requires require-source-vpce or remove-gateway-route')
+            endpoint_path.validate(perturbed)
+            perturbed_results = endpoint_path.run_scenario(perturbed)
+            stdout = f'Controlled perturbation: {change}.\n'
+            stdout += 'Baseline: ' + ', '.join(f'{r["id"]}={r["outcome"]}' for r in baseline) + '\n'
+            stdout += 'Perturbed: ' + ', '.join(f'{r["id"]}={r["outcome"]}' for r in perturbed_results) + '\n'
+            stdout += endpoint_path.format_report(perturbed, perturbed_results)
+        else:
+            stdout = endpoint_path.format_report(endpoint, baseline)
+        return stdout, '', 'derived', {'operation': operation, 'fixture': endpoint.get('name', 'curated-private-access')}
     fixture = _fixture(scenario)
     iam_eval.validate_scenario(fixture)
     if operation == 'iam_evaluate':
