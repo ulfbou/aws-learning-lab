@@ -3,6 +3,8 @@ import hashlib
 import json
 import subprocess
 import sys
+from contextlib import redirect_stdout
+from io import StringIO
 
 import pytest
 
@@ -418,6 +420,84 @@ def test_guided_sessions_gate_predictions_and_run_offline_only(
     report = learn_session.report_markdown(session, events, scenario)
     assert 'expected:' not in report.lower()
     assert 'why:' not in report.lower()
+
+
+@pytest.mark.parametrize(('scenario_id', 'evidence_choice'), [
+    ('iam-policy-investigation', 'identity'),
+    ('iam-policy-investigation', 'boundary-session'),
+    ('iam-policy-investigation', 'resource-principal'),
+    ('iam-policy-investigation', 'model'),
+    ('vpc-network-path-investigation', 'routing'),
+    ('vpc-network-path-investigation', 'return-path'),
+    ('vpc-network-path-investigation', 'service-path'),
+    ('vpc-network-path-investigation', 'authorization'),
+    ('vpc-network-path-investigation', 'cost'),
+])
+def test_investigation_gates_require_nonblank_commitment_and_allow_card_repeats(
+        tmp_path, monkeypatch, scenario_id, evidence_choice):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    scenario, path = learn_cli._resolve_scenario(REPO_ROOT, scenario_id)
+    _, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+    valid_prediction = scenario['steps']['observe_brief']['options'][0]['id']
+    valid_transfer = scenario['steps']['transfer']['options'][0]['id']
+    answers = iter([
+        valid_prediction,
+        '   ', 'evidence', 'Initial causal hypothesis with a discriminator and falsifier.',
+        evidence_choice, 'Interpret the first selected card and state what to inspect next.',
+        evidence_choice, 'Synthesize both evidence requests and state one limitation.',
+        '   ', 'evidence', 'Predict the controlled change and identify what stays fixed.',
+        'Explain the modeled change and its limits.',
+        valid_transfer, 'Explain why that transfer test discriminates and name an unknown.',
+    ])
+    output = StringIO()
+    adapter = learn_cli.learn_adapters.run_adapter
+    evidence_outputs = []
+    operation_calls = []
+
+    def checked_adapter(operation, active_scenario, **kwargs):
+        events = learn_session.replay_events(directory)
+        visible = output.getvalue()
+        if operation in ('iam_policy_evidence', 'vpc_path_evidence'):
+            rationale = next((event for event in events if event.get('step') == 'initial_rationale'
+                              and event.get('type') == 'reflection_recorded'), None)
+            assert rationale is not None and rationale['payload']['text'].strip()
+            assert kwargs['evidence_choice'] == evidence_choice
+            if not evidence_outputs:
+                assert 'No evidence has been revealed yet.' in visible
+                assert 'Evidence class:' not in visible
+            evidence_outputs.append(kwargs['evidence_choice'])
+        elif operation in ('iam_key_perturbation', 'vpc_return_rule_perturbation'):
+            prediction = next((event for event in events
+                               if event.get('step') == 'perturbation_prediction'
+                               and event.get('type') == 'reflection_recorded'), None)
+            assert prediction is not None and prediction['payload']['text'].strip()
+            assert 'Controlled fixture change:' not in visible
+            assert 'Baseline modeled decision:' not in visible
+            assert 'Baseline modeled paths:' not in visible
+        operation_calls.append(operation)
+        return adapter(operation, active_scenario, **kwargs)
+
+    def read_input(_prompt):
+        return next(answers)
+
+    monkeypatch.setattr(
+        subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('offline flow spawned a subprocess'))
+    monkeypatch.setattr('builtins.input', read_input)
+    monkeypatch.setattr(learn_cli.learn_adapters, 'run_adapter', checked_adapter)
+    with redirect_stdout(output):
+        assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+
+    session, events = learn_session.load_session(directory)
+    assert session['status'] == 'completed'
+    assert evidence_outputs == [evidence_choice, evidence_choice]
+    if scenario_id == 'iam-policy-investigation':
+        expected_operations = ['iam_policy_evidence', 'iam_policy_evidence', 'iam_key_perturbation']
+    else:
+        expected_operations = ['vpc_path_evidence', 'vpc_path_evidence', 'vpc_return_rule_perturbation']
+    assert operation_calls == expected_operations
+    assert 'Controlled fixture change:' in output.getvalue()
+    evidence_events = [event for event in events if event['type'] == 'evidence_viewed']
+    assert len(evidence_events) == 3
 
 
 def test_offline_investigation_never_starts_a_subprocess(tmp_path, monkeypatch):
