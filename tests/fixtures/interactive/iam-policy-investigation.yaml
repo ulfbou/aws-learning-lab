@@ -1,0 +1,211 @@
+schema_version: 1
+id: iam-policy-investigation
+title: IAM Policy Investigation - Release Publisher
+week: 1
+objective: Distinguish identity, boundary, session and resource-policy evidence for a denied object write.
+prerequisites:
+  - iam-evaluation-layers
+mode: offline
+cost_policy: zero
+capabilities:
+  - iam_evaluate
+variables:
+  evidence_choice:
+    type: choice
+    enum: [identity, boundary-session, resource-principal, model]
+  second_evidence_choice:
+    type: choice
+    enum: [identity, boundary-session, resource-principal, model]
+  perturbation:
+    type: choice
+    enum: [change-resource]
+steps:
+  observe_brief:
+    kind: prediction
+    prompt: "A same-account temporary role session arn:aws:sts::111122223333:assumed-role/artifact-publisher/run-3 attempts s3:PutObject on arn:aws:s3:::release-bundles/restricted/release.zip. A synthetic record reports AccessDenied without a deciding layer. The role ARN is arn:aws:iam::111122223333:role/artifact-publisher. Assume no SCP/RCP, conditions, cross-account policy, endpoint policy, KMS/ACL/Block Public Access, or other controls beyond the evidence cards. A successful role assumption does not prove object authorization. All records are invented and offline. Which first hypothesis would you test?"
+    options:
+      - id: identity
+        label: The identity policies do not allow this exact request.
+        next: initial_rationale
+      - id: boundary
+        label: A permissions boundary or session policy limits the request.
+        next: initial_rationale
+      - id: resource
+        label: A resource policy or principal distinction is involved.
+        next: initial_rationale
+  initial_rationale:
+    kind: reflection
+    prompt: "Before any evidence, state your exact causal hypothesis, one competing explanation, a discriminating observation, and what would change your mind."
+    next: select_evidence
+  select_evidence:
+    kind: choice
+    prompt: "Choose the first evidence item. You will be able to request a second item after interpreting this one."
+    options:
+      - id: identity
+        label: Inspect the identity policy and exact request.
+        next: evidence_identity
+      - id: boundary-session
+        label: Inspect the permissions boundary and session policy.
+        next: evidence_boundary
+      - id: resource-principal
+        label: Inspect the resource policy and caller/principal forms.
+        next: evidence_resource
+      - id: model
+        label: Request the constrained offline model result.
+        next: evidence_model
+  evidence_identity:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_evidence
+    prompt: Identity and request evidence
+    next: first_evidence_reflection
+  evidence_boundary:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_evidence
+    prompt: Boundary and session evidence
+    next: first_evidence_reflection
+  evidence_resource:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_evidence
+    prompt: Resource policy and principal evidence
+    next: first_evidence_reflection
+  evidence_model:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_evidence
+    prompt: Constrained offline model result
+    next: first_evidence_reflection
+  first_evidence_reflection:
+    kind: reflection
+    prompt: "Interpret this evidence. Which hypothesis does it support or weaken, and what evidence would discriminate next?"
+    next: select_second_evidence
+  select_second_evidence:
+    kind: choice
+    prompt: "Choose another evidence item. Repeating an item is allowed; explain why it remains useful."
+    options:
+      - id: identity
+        label: Inspect the identity policy and exact request.
+        next: second_evidence_identity
+      - id: boundary-session
+        label: Inspect the permissions boundary and session policy.
+        next: second_evidence_boundary
+      - id: resource-principal
+        label: Inspect the resource policy and caller/principal forms.
+        next: second_evidence_resource
+      - id: model
+        label: Request the constrained offline model result.
+        next: second_evidence_model
+  second_evidence_identity:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_second_evidence
+    prompt: Identity and request evidence
+    next: synthesis
+  second_evidence_boundary:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_second_evidence
+    prompt: Boundary and session evidence
+    next: synthesis
+  second_evidence_resource:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_second_evidence
+    prompt: Resource policy and principal evidence
+    next: synthesis
+  second_evidence_model:
+    kind: evidence
+    operation: iam_policy_evidence
+    selection_step: select_second_evidence
+    prompt: Constrained offline model result
+    next: synthesis
+  synthesis:
+    kind: reflection
+    prompt: "Revise or confirm your hypothesis from the viewed evidence. Explain the causal policy interaction, explicit versus implicit denial, and one limitation."
+    next: perturbation_prediction
+  perturbation_prediction:
+    kind: reflection
+    prompt: "Before the result, predict what changes if only the requested key moves outside the restricted prefix. State what stays fixed and why."
+    next: perturbation_result
+  perturbation_result:
+    kind: operation
+    operation: iam_key_perturbation
+    prompt: "Offline controlled change: request an object outside the restricted prefix; all policies and principal details stay fixed."
+    next: perturbation_reflection
+  perturbation_reflection:
+    kind: reflection
+    prompt: "Explain the changed result, the deciding layer, what your prediction got right or wrong, and what the fixture cannot prove."
+    next: transfer
+  transfer:
+    kind: transfer
+    prompt: "Transfer: a federated role session has an identity Allow and an S3 bucket policy naming the role-session ARN, but the permissions boundary has no matching Allow. Which next evidence would best distinguish whether an implicit boundary limit applies?"
+    options:
+      - id: principal-semantics
+        label: Compare the exact role ARN and session ARN in the resource policy with the request caller.
+        next: transfer_reflection
+      - id: boundary-policy
+        label: Inspect the matching boundary statement and request resource.
+        next: transfer_reflection
+      - id: live-authorization
+        label: Check the real request and applicable account/service controls, with authorization.
+        next: transfer_reflection
+  transfer_reflection:
+    kind: reflection
+    prompt: "Explain why your next observation discriminates, name a limitation, and distinguish this model from observed AWS behavior."
+    next: end
+  end:
+    kind: end
+    prompt: Review your investigation record.
+completion:
+  report_title: IAM policy investigation complete
+  summary: Offline fixture and constrained model only. Completion is not evidence of mastery or live AWS authorization.
+fixture:
+  name: release-publisher-policy-case
+  limitations:
+    - The policy evaluator is an offline model of a limited subset of documented IAM behavior, not an AWS observation.
+    - Conditions, cross-account controls, SCP/RCP visibility and service-specific controls are not modeled in this training case.
+  iam:
+    policies:
+      artifact-publisher:
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::release-bundles/*
+      publisher-boundary:
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::release-bundles/*
+          - Effect: Deny
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::release-bundles/restricted/*
+      publisher-session:
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::release-bundles/*
+      release-bucket:
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::111122223333:role/artifact-publisher
+            Action: s3:PutObject
+            Resource: arn:aws:s3:::release-bundles/*
+    principals:
+      publisher-session:
+        type: role-session
+        arn: arn:aws:sts::111122223333:assumed-role/artifact-publisher/run-3
+        role_arn: arn:aws:iam::111122223333:role/artifact-publisher
+        identity: [artifact-publisher]
+        boundary: publisher-boundary
+        session_policy: publisher-session
+    experiments:
+      - id: restricted-write
+        question: Is the exact restricted-prefix PutObject request allowed?
+        principal: publisher-session
+        action: s3:PutObject
+        resource: arn:aws:s3:::release-bundles/restricted/release.zip
+        resource_policy: release-bucket
+        expect: explicitDeny

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import iam_eval
+import learn_schema
 import vpc_path
 import endpoint_path
 
@@ -22,8 +23,160 @@ def _fixture(scenario: dict[str, Any]) -> dict[str, Any]:
     return fixture
 
 
+def _iam_investigation_fixture(scenario: dict[str, Any]) -> dict[str, Any]:
+    fixture = scenario.get('fixture', {}).get('iam')
+    if not isinstance(fixture, dict):
+        raise AdapterError('investigation fixture is missing its iam mapping')
+    try:
+        iam_eval.validate_scenario(fixture)
+    except (iam_eval.ScenarioError, KeyError, TypeError) as exc:
+        raise AdapterError(f'investigation IAM fixture is invalid: {exc}') from exc
+    return fixture
+
+
+def _vpc_investigation_fixture(scenario: dict[str, Any]) -> dict[str, Any]:
+    scenario_fixture = scenario.get('fixture', {})
+    fixture = scenario_fixture.get('vpc')
+    if fixture is None:
+        if scenario_fixture.get('vpc_source') != 'vpc-traffic-path':
+            raise AdapterError('investigation fixture has no registered VPC source')
+        source_path = (Path(__file__).resolve().parents[2] / 'tests' / 'fixtures' / 'interactive'
+                       / 'vpc-traffic-path.yaml')
+        try:
+            source = learn_schema.load_scenario(source_path)
+        except (learn_schema.ScenarioError, OSError) as exc:
+            raise AdapterError(f'cannot load the registered VPC source: {exc}') from exc
+        fixture = source.get('fixture', {}).get('vpc')
+    if not isinstance(fixture, dict):
+        raise AdapterError('investigation fixture is missing its VPC mapping')
+    try:
+        vpc_path.validate_scenario(fixture)
+    except (vpc_path.ScenarioError, KeyError, TypeError) as exc:
+        raise AdapterError(f'investigation VPC fixture is invalid: {exc}') from exc
+    return fixture
+
+
+def _policy_json(fixture: dict[str, Any], names: list[str]) -> list[str]:
+    return [f'{name}:\n{json.dumps(fixture["policies"][name], indent=2, sort_keys=True)}'
+            for name in names]
+
+
 def run_adapter(operation: str, scenario: dict[str, Any], *, evidence_choice: str | None = None,
                 perturbation_choice: str | None = None) -> tuple[str, str, str, dict[str, Any]]:
+    if operation == 'iam_policy_evidence':
+        fixture = _iam_investigation_fixture(scenario)
+        exp = fixture['experiments'][0]
+        principal = fixture['principals'][exp['principal']]
+        choice = evidence_choice
+        if choice == 'identity':
+            lines = ['Evidence class: FIXTURE policy input; no AWS request was observed.',
+                     f'Request: {exp["action"]} {exp["resource"]}',
+                     *_policy_json(fixture, principal.get('identity', []))]
+            provenance = 'fixture'
+        elif choice == 'boundary-session':
+            names = [name for name in (principal.get('boundary'), principal.get('session_policy')) if name]
+            lines = ['Evidence class: FIXTURE policy input; no AWS request was observed.', *_policy_json(fixture, names)]
+            provenance = 'fixture'
+        elif choice == 'resource-principal':
+            name = exp.get('resource_policy')
+            names = [name] if name else []
+            lines = ['Evidence class: FIXTURE policy input; no AWS request was observed.',
+                     f'Principal type: {principal["type"]}', f'Caller session ARN: {principal["arn"]}',
+                     f'Role ARN: {principal.get("role_arn", "(none)")}', *_policy_json(fixture, names)]
+            provenance = 'fixture'
+        elif choice == 'model':
+            result = iam_eval.evaluate(fixture, exp)
+            lines = ['Evidence class: DERIVED constrained IAM model; not an AWS observation.',
+                     f'Modeled decision: {result["decision"]}']
+            provenance = 'derived'
+        else:
+            raise AdapterError('IAM policy evidence requires a registered evidence choice')
+        return '\n'.join(lines) + '\n', '', provenance, {
+            'operation': operation, 'evidence_choice': choice, 'fixture': scenario['fixture']['name']}
+    if operation == 'iam_key_perturbation':
+        fixture = _iam_investigation_fixture(scenario)
+        baseline_fixture = copy.deepcopy(fixture)
+        changed_fixture = copy.deepcopy(fixture)
+        changed_exp = changed_fixture['experiments'][0]
+        changed_exp['resource'] = 'arn:aws:s3:::release-bundles/public/release.zip'
+        baseline = iam_eval.evaluate(baseline_fixture, baseline_fixture['experiments'][0])
+        changed = iam_eval.evaluate(changed_fixture, changed_exp)
+        stdout = '\n'.join([
+            'Controlled fixture change: only the requested object key moved outside the restricted prefix.',
+            f'Baseline modeled decision: {baseline["decision"]}',
+            f'Changed modeled decision: {changed["decision"]}',
+            'Evidence class: DERIVED constrained IAM model; not an AWS observation.',
+        ]) + '\n'
+        return stdout, '', 'derived', {'operation': operation, 'baseline': baseline['decision'],
+                                        'perturbed': changed['decision'], 'fixture': scenario['fixture']['name']}
+    if operation == 'vpc_path_evidence':
+        fixture = _vpc_investigation_fixture(scenario)
+        net = fixture['network']
+        context = scenario['fixture'].get('path_context', {})
+        choice = evidence_choice
+        if choice == 'routing':
+            lines = ['Evidence class: FIXTURE route-table and association input; route configuration does not prove delivery.']
+            shown_tables = set()
+            for subnet_name, subnet in net['subnets'].items():
+                table_name = subnet['route_table']
+                lines.append(f'{subnet_name} associated_table={table_name}')
+                if table_name not in shown_tables:
+                    shown_tables.add(table_name)
+                    lines.extend(f'  {route["dest"]} -> {route["target"]} '
+                                 f'(source={route.get("source", "static")})'
+                                 for route in net['route_tables'][table_name])
+            lines.extend(f'{key}: {value}' for key, value in context.items()
+                         if key == 's3_gateway_endpoint')
+            provenance = 'fixture'
+        elif choice == 'return-path':
+            lines = ['Evidence class: DERIVED single-VPC flow model; not an AWS packet observation.']
+            for exp in fixture['experiments']:
+                result = vpc_path.evaluate(net, exp['flow'])
+                lines.append(f'[{exp["id"]}] modeled path: {result["outcome"]}')
+                for leg in ('forward', 'return'):
+                    lines.append(f'  {leg}:')
+                    if not result[leg]:
+                        lines.append('    not evaluated')
+                    else:
+                        lines.extend(f'    {step["decision"]:<5} {step["check"]}: {step["detail"]}'
+                                     for step in result[leg])
+            provenance = 'derived'
+        elif choice in ('service-path', 'authorization', 'cost'):
+            keys = {'service-path': ('external_destination', 'private_service_endpoint',
+                                     's3_gateway_endpoint', 'dns'),
+                    'authorization': ('authorization',),
+                    'cost': ('cost_context',)}[choice]
+            label = {'service-path': 'FIXTURE egress configuration; no DNS resolution or service access was observed.',
+                     'authorization': 'FIXTURE scope statement; no service authorization result is supplied.',
+                     'cost': 'QUALITATIVE documented-behavior context; no account pricing or usage is verified.'}[choice]
+            lines = [f'Evidence class: {label}']
+            lines.extend(f'{key}: {context[key]}' for key in keys if key in context)
+            provenance = 'fixture'
+        else:
+            raise AdapterError('VPC path evidence requires a registered evidence choice')
+        return '\n'.join(lines) + '\n', '', provenance, {
+            'operation': operation, 'evidence_choice': choice,
+            'fixture': scenario['fixture']['name']}
+    if operation == 'vpc_return_rule_perturbation':
+        fixture = _vpc_investigation_fixture(scenario)
+        net = fixture['network']
+        baseline = {exp['id']: vpc_path.evaluate(net, exp['flow'])['outcome']
+                    for exp in fixture['experiments']}
+        changed_net = copy.deepcopy(net)
+        changed_net['nacls']['acl-private']['outbound'].append({
+            'rule': 105, 'protocol': 'tcp', 'from': 49152, 'to': 49152,
+            'cidr': '0.0.0.0/0', 'action': 'allow'})
+        changed = {exp['id']: vpc_path.evaluate(changed_net, exp['flow'])['outcome']
+                   for exp in fixture['experiments']}
+        stdout = '\n'.join([
+            'Controlled fixture change: added only an outbound NACL allow for the reply port in acl-private.',
+            'Baseline modeled paths: ' + ', '.join(f'{name}={value}' for name, value in baseline.items()),
+            'Changed modeled paths: ' + ', '.join(f'{name}={value}' for name, value in changed.items()),
+            'This path model does not evaluate service authorization or prove AWS reachability.',
+            'Evidence class: DERIVED single-VPC flow model; not an AWS observation.',
+        ]) + '\n'
+        return stdout, '', 'derived', {'operation': operation, 'baseline': baseline,
+                                        'perturbed': changed, 'fixture': fixture['name']}
     if operation in ('vpc_route_evidence', 'vpc_return_evidence', 'vpc_service_evidence'):
         net = scenario.get('fixture', {}).get('vpc')
         if not isinstance(net, dict):

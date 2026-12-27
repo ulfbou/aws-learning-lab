@@ -81,6 +81,15 @@ def test_unregistered_capability_and_unsafe_operation_fail():
         learn_schema.validate_scenario(broken)
 
 
+def test_selection_step_must_reference_a_choice_step():
+    scenario = learn_schema.load_scenario(
+        REPO_ROOT / 'tests' / 'fixtures' / 'interactive' / 'iam-policy-investigation.yaml')
+    broken = json.loads(json.dumps(scenario))
+    broken['steps']['evidence_identity']['selection_step'] = 'initial_rationale'
+    with pytest.raises(learn_schema.ScenarioError, match='selection_step must reference a choice'):
+        learn_schema.validate_scenario(broken)
+
+
 def test_cycle_and_unreachable_required_step_fail():
     scenario = learn_schema.load_scenario(FIXTURE)
     broken = json.loads(json.dumps(scenario))

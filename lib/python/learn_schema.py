@@ -9,7 +9,7 @@ REGISTERED_CAPABILITIES = frozenset({'iam_evaluate', 'vpc_evaluate', 'endpoint_e
 SCHEMA_KEYS = {'schema_version', 'id', 'title', 'week', 'objective', 'prerequisites', 'mode',
                'cost_policy', 'capabilities', 'variables', 'steps', 'completion', 'fixture'}
 VARIABLE_TYPES = {'string', 'integer', 'boolean', 'choice'}
-STEP_KEYS = {'kind', 'prompt', 'options', 'operation', 'next', 'variable', 'choices'}
+STEP_KEYS = {'kind', 'prompt', 'options', 'operation', 'selection_step', 'next', 'variable', 'choices'}
 STEP_KINDS = {'choice', 'prediction', 'reflection', 'operation', 'evidence', 'transfer', 'end'}
 MODE_KEYS = frozenset({'offline', 'aws-read', 'hybrid'})
 
@@ -132,18 +132,24 @@ def validate_scenario(data: Any) -> None:
         else:
             if 'options' in step:
                 raise ScenarioError(f'step {step_id!r} of kind {kind} cannot have options')
+        if 'selection_step' in step and (kind not in ('operation', 'evidence')
+                                         or not isinstance(step['selection_step'], str)):
+            raise ScenarioError(f'step {step_id!r} selection_step is valid only on an operation or evidence step')
         if kind in ('operation', 'evidence'):
             operation = step.get('operation')
             if operation not in ('iam_evaluate', 'identity_match', 'boundary_match', 'iam_perturbation',
                                  'iam_perturbation_resource', 'vpc_evaluate', 'vpc_perturbation',
                                  'vpc_route_evidence', 'vpc_return_evidence', 'vpc_service_evidence',
                                  'endpoint_evaluate', 'endpoint_perturbation',
-                                 'endpoint_policy_perturbation', 'route_perturbation', 'cost_evidence'):
+                                 'endpoint_policy_perturbation', 'route_perturbation', 'cost_evidence',
+                                 'iam_policy_evidence', 'iam_key_perturbation',
+                                 'vpc_path_evidence', 'vpc_return_rule_perturbation'):
                 raise ScenarioError(f'step {step_id!r} has unregistered operation {operation!r}')
             if kind == 'evidence' and operation not in ('identity_match', 'boundary_match',
                                                         'vpc_evaluate', 'vpc_route_evidence',
                                                         'vpc_return_evidence', 'vpc_service_evidence',
-                                                        'endpoint_evaluate', 'cost_evidence'):
+                                                        'endpoint_evaluate', 'cost_evidence',
+                                                        'iam_policy_evidence', 'vpc_path_evidence'):
                 raise ScenarioError(f'evidence step {step_id!r} has unsupported evidence operation')
         if kind in ('choice', 'prediction', 'transfer'):
             if set(step) - STEP_KEYS or 'next' in step:
@@ -163,6 +169,11 @@ def validate_scenario(data: Any) -> None:
     if steps['end'].get('kind') != 'end':
         raise ScenarioError("step 'end' must use kind end")
     _validate_targets(steps)
+    for step_id, step in steps.items():
+        selection_step = step.get('selection_step')
+        if selection_step is not None:
+            if selection_step not in steps or steps[selection_step].get('kind') != 'choice':
+                raise ScenarioError(f"step {step_id!r} selection_step must reference a choice step")
     _validate_graph(steps)
     completion = data.get('completion')
     if not isinstance(completion, dict):

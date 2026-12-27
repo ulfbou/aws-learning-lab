@@ -3,6 +3,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from conftest import LIB_PYTHON, REPO_ROOT, run_tool
 
 sys.path.insert(0, str(LIB_PYTHON))
@@ -25,6 +27,64 @@ def test_scenarios_load_and_list():
         scenario, path = learn_cli._resolve_scenario(REPO_ROOT, scenario_id)
         assert scenario['id'] == scenario_id
         assert learn_schema.load_scenario(path)['mode'] == 'offline'
+
+
+def test_guided_investigations_load_but_remain_out_of_default_discovery():
+    listed = run_tool('labs', 'learn', 'list', '--json')
+    ids = {item['id'] for item in json.loads(listed.stdout)}
+    investigation_ids = {'iam-policy-investigation', 'vpc-network-path-investigation'}
+    assert not investigation_ids & ids
+    for scenario_id in investigation_ids:
+        scenario, path = learn_cli._resolve_scenario(REPO_ROOT, scenario_id)
+        assert scenario['id'] == scenario_id
+        assert learn_schema.load_scenario(path)['mode'] == 'offline'
+
+
+def test_investigation_evidence_omits_model_expectations_and_explanations():
+    iam_scenario, _ = learn_cli._resolve_scenario(REPO_ROOT, 'iam-policy-investigation')
+    for choice in ('identity', 'boundary-session', 'resource-principal', 'model'):
+        output, stderr, provenance, _ = learn_adapters.run_adapter(
+            'iam_policy_evidence', iam_scenario, evidence_choice=choice)
+        assert stderr == ''
+        assert provenance in ('fixture', 'derived')
+        assert 'expected:' not in output.lower()
+        assert 'matches_expectation' not in output
+        assert 'why:' not in output.lower()
+
+    network_scenario, _ = learn_cli._resolve_scenario(REPO_ROOT, 'vpc-network-path-investigation')
+    outputs = {}
+    for choice in ('routing', 'return-path', 'service-path', 'authorization', 'cost'):
+        output, stderr, provenance, _ = learn_adapters.run_adapter(
+            'vpc_path_evidence', network_scenario, evidence_choice=choice)
+        outputs[choice] = output
+        assert stderr == ''
+        assert provenance in ('fixture', 'derived')
+        assert 'expected:' not in output.lower()
+        assert 'matches_expectation' not in output
+        assert 'why:' not in output.lower()
+    assert len(set(outputs.values())) == len(outputs)
+    assert 'rtb-private' in outputs['routing'] and 'rtb-public' in outputs['routing']
+    assert '[P2] modeled path: return-blocked' in outputs['return-path']
+    assert 'authorization remains unknown' in outputs['authorization']
+
+
+def test_investigation_perturbations_change_only_the_declared_result():
+    iam_scenario, _ = learn_cli._resolve_scenario(REPO_ROOT, 'iam-policy-investigation')
+    iam_output, _, provenance, iam_extra = learn_adapters.run_adapter('iam_key_perturbation', iam_scenario)
+    assert provenance == 'derived'
+    assert iam_extra['baseline'] == 'explicitDeny'
+    assert iam_extra['perturbed'] == 'allowed'
+    assert 'why:' not in iam_output.lower() and 'expected:' not in iam_output.lower()
+
+    network_scenario, _ = learn_cli._resolve_scenario(REPO_ROOT, 'vpc-network-path-investigation')
+    network_output, _, provenance, network_extra = learn_adapters.run_adapter(
+        'vpc_return_rule_perturbation', network_scenario)
+    assert provenance == 'derived'
+    assert network_extra['baseline'] == {'P1': 'established', 'P2': 'return-blocked'}
+    assert network_extra['perturbed'] == {'P1': 'established', 'P2': 'established'}
+    assert 'P2=established' in network_output
+    assert 'does not evaluate service authorization' in network_output
+    assert 'why:' not in network_output.lower() and 'expected:' not in network_output.lower()
 
 
 def test_vpc_fixture_matches_existing_evaluator():
