@@ -1,0 +1,195 @@
+schema_version: 1
+id: vpc-network-path-investigation
+title: VPC Network Path Investigation
+week: 2
+objective: Distinguish route configuration, forward and return controls, egress choices, and authorization limits.
+prerequisites:
+  - vpc-traffic-path-evaluation
+mode: offline
+cost_policy: zero
+capabilities:
+  - vpc_evaluate
+variables:
+  evidence_choice:
+    type: choice
+    enum: [routing, return-path, service-path, authorization, cost]
+  second_evidence_choice:
+    type: choice
+    enum: [routing, return-path, service-path, authorization, cost]
+steps:
+  observe_brief:
+    kind: prediction
+    prompt: "Two synthetic checks concern a private application: outbound HTTPS from an app subnet to external address 198.51.100.7, and HTTPS between app subnets. These are fixture flows, not AWS observations. The network model reports no live packets, DNS, IAM, service response, or endpoint behavior. No credentials or live account are involved. Which first hypothesis would you test?"
+    options:
+      - id: routing
+        label: A subnet association or matching route differs between the two paths.
+        next: initial_rationale
+      - id: return-path
+        label: Forward traffic is permitted, but a stateless return-path rule blocks one reply.
+        next: initial_rationale
+      - id: security-group
+        label: Stateful security-group rules or their scope explain the different outcomes.
+        next: initial_rationale
+      - id: service-path
+        label: The external destination uses a different egress path or authorization layer.
+        next: initial_rationale
+  initial_rationale:
+    kind: reflection
+    prompt: "Before evidence, state separate hypotheses for the two flows, one competing explanation, a discriminating observation, and what would change your mind."
+    next: select_evidence
+  select_evidence:
+    kind: choice
+    prompt: "Choose the first evidence item. After interpreting it, you may request a second item."
+    options:
+      - id: routing
+        label: Inspect subnet-to-route-table associations and matching routes.
+        next: evidence_routing
+      - id: return-path
+        label: Inspect modeled forward and return security-group/network-ACL decisions.
+        next: evidence_return
+      - id: service-path
+        label: Inspect the curated egress and endpoint context.
+        next: evidence_service
+      - id: authorization
+        label: Inspect which authorization evidence is and is not supplied.
+        next: evidence_authorization
+      - id: cost
+        label: Compare qualitative gateway, interface-endpoint and NAT trade-offs.
+        next: evidence_cost
+  evidence_routing:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_evidence
+    prompt: Route-table and association evidence
+    next: first_evidence_reflection
+  evidence_return:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_evidence
+    prompt: Forward and return path model evidence
+    next: first_evidence_reflection
+  evidence_service:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_evidence
+    prompt: Egress and endpoint context evidence
+    next: first_evidence_reflection
+  evidence_authorization:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_evidence
+    prompt: Authorization evidence limits
+    next: first_evidence_reflection
+  evidence_cost:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_evidence
+    prompt: Qualitative path cost and isolation evidence
+    next: first_evidence_reflection
+  first_evidence_reflection:
+    kind: reflection
+    prompt: "Interpret this evidence. Which hypothesis does it support or weaken, and what evidence would discriminate next?"
+    next: select_second_evidence
+  select_second_evidence:
+    kind: choice
+    prompt: "Choose another evidence item. Repeating an item is allowed; explain why it remains useful."
+    options:
+      - id: routing
+        label: Inspect subnet-to-route-table associations and matching routes.
+        next: second_evidence_routing
+      - id: return-path
+        label: Inspect modeled forward and return security-group/network-ACL decisions.
+        next: second_evidence_return
+      - id: service-path
+        label: Inspect the curated egress and endpoint context.
+        next: second_evidence_service
+      - id: authorization
+        label: Inspect which authorization evidence is and is not supplied.
+        next: second_evidence_authorization
+      - id: cost
+        label: Compare qualitative gateway, interface-endpoint and NAT trade-offs.
+        next: second_evidence_cost
+  second_evidence_routing:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_second_evidence
+    prompt: Route-table and association evidence
+    next: synthesis
+  second_evidence_return:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_second_evidence
+    prompt: Forward and return path model evidence
+    next: synthesis
+  second_evidence_service:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_second_evidence
+    prompt: Egress and endpoint context evidence
+    next: synthesis
+  second_evidence_authorization:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_second_evidence
+    prompt: Authorization evidence limits
+    next: synthesis
+  second_evidence_cost:
+    kind: evidence
+    operation: vpc_path_evidence
+    selection_step: select_second_evidence
+    prompt: Qualitative path cost and isolation evidence
+    next: synthesis
+  synthesis:
+    kind: reflection
+    prompt: "Explain both flows separately: route associations, forward and return controls, reachability versus authorization, one architecture trade-off, and one evidence limitation."
+    next: perturbation_prediction
+  perturbation_prediction:
+    kind: reflection
+    prompt: "Before the result, predict what changes if only acl-private gains an outbound allow for the reply port. State what remains fixed."
+    next: perturbation_result
+  perturbation_result:
+    kind: operation
+    operation: vpc_return_rule_perturbation
+    prompt: "Offline controlled change: add only an outbound NACL reply-port allow to acl-private; retain all other fixture inputs."
+    next: perturbation_reflection
+  perturbation_reflection:
+    kind: reflection
+    prompt: "Explain the changed and unchanged paths, what remains unknown about authorization, and what the fixture does not establish about AWS."
+    next: transfer
+  transfer:
+    kind: transfer
+    prompt: "Transfer: an isolated private subnet has only its local route, while another private subnet has an S3 gateway prefix-list route. A workload reports S3 timeouts. Which next observation best discriminates a route-selection issue?"
+    options:
+      - id: associations
+        label: Compare each workload subnet's associated route table and S3 prefix-list route.
+        next: transfer_reflection
+      - id: nacl
+        label: Compare inbound and outbound NACL rules for ephemeral reply traffic.
+        next: transfer_reflection
+      - id: policy
+        label: Inspect IAM and bucket policy before confirming that a network path exists.
+        next: transfer_reflection
+  transfer_reflection:
+    kind: reflection
+    prompt: "Explain why your selected test discriminates, name one unknown, and separate route configuration from observed delivery or authorization."
+    next: end
+  end:
+    kind: end
+    prompt: Review your investigation record.
+completion:
+  report_title: VPC network path investigation complete
+  summary: Offline fixture and constrained path model only. Completion is not proof of live reachability or authorization.
+fixture:
+  name: private-application-egress
+  limitations:
+    - The curated source is an offline documented-behavior model, not an AWS observation.
+    - Public egress and inter-subnet flows are modeled; interface endpoints, endpoint far sides, DNS, IPv6 and live packet delivery are not.
+    - Route configuration evidence alone does not prove packet delivery, and no IAM or service authorization is evaluated.
+  vpc_source: vpc-traffic-path
+  path_context:
+    external_destination: 198.51.100.7
+    private_service_endpoint: None in this fixture.
+    s3_gateway_endpoint: No S3 prefix-list route is present in the curated route tables.
+    dns: No DNS lookup or hostname resolution is modeled.
+    authorization: No IAM, bucket policy, or service response evidence is supplied; authorization remains unknown.
+    cost_context: Gateway endpoints for supported services avoid endpoint-hour charges; interface endpoints incur hourly and data-processing charges; NAT provides broader egress with its own hourly and usage costs. No workload volumes or account prices are supplied.

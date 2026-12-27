@@ -26,6 +26,14 @@ def scenario_paths(root: Path) -> dict[str, Path]:
     }
 
 
+def _guided_scenario_paths(root: Path) -> dict[str, Path]:
+    base = root / 'tests' / 'fixtures' / 'interactive'
+    return {
+        'iam-policy-investigation': base / 'iam-policy-investigation.yaml',
+        'vpc-network-path-investigation': base / 'vpc-network-path-investigation.yaml',
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='labs learn', allow_abbrev=False,
                                      description='Offline interactive investigation CLI. No AWS calls.')
@@ -80,7 +88,8 @@ def command_list(root: Path, args: argparse.Namespace) -> int:
 
 
 def _resolve_scenario(root: Path, scenario_id: str) -> tuple[dict[str, Any], Path]:
-    path = fixture_scenario_path(root) if scenario_id == 'iam-boundary' else scenario_paths(root).get(scenario_id)
+    path = (fixture_scenario_path(root) if scenario_id == 'iam-boundary'
+            else scenario_paths(root).get(scenario_id) or _guided_scenario_paths(root).get(scenario_id))
     if path is None:
         raise learn_session.SessionError(f"unknown scenario id {scenario_id!r}; run 'bin/labs learn list'")
     try:
@@ -383,10 +392,11 @@ def run_interactive(root: Path, directory: Path, scenario: dict[str, Any]) -> in
                                                {'operation': operation, 'offline': True}, 'fixture')
                     try:
                         selection_events = learn_session.replay_events(directory)
+                        selection_step = step.get('selection_step', 'select_evidence')
                         selected_evidence = next((event.get('payload', {}).get('option_id')
                                                   for event in reversed(selection_events)
                                                   if event.get('type') == 'choice_recorded'
-                                                  and event.get('step') == 'select_evidence'), None)
+                                                  and event.get('step') == selection_step), None)
                         selected_perturbation = next((event.get('payload', {}).get('option_id')
                                                       for event in reversed(selection_events)
                                                       if event.get('type') == 'choice_recorded'

@@ -366,6 +366,60 @@ def test_completed_session_resume_does_not_duplicate_completion(tmp_path, monkey
     assert learn_session.report_markdown(session, events, scenario) == learn_session.report_markdown(session, events, scenario)
 
 
+@pytest.mark.parametrize(('scenario_id', 'answers', 'expected_operations'), [
+    ('iam-policy-investigation', [
+        'boundary', 'Initial boundary hypothesis; inspect the exact policy.',
+        'identity', 'Identity evidence suggests a grant; boundary evidence remains relevant.',
+        'resource-principal', 'The resource names the role; now compare the boundary and model.',
+        'Boundary denies the restricted key; the resource grant does not remove that explicit deny.',
+        'The public key should no longer match the restricted-prefix deny; all other policies stay fixed.',
+        'The model changes after the resource change; this is not live authorization evidence.',
+        'boundary-policy', 'Inspect the exact boundary and session principal distinction.',
+    ], ['iam_policy_evidence', 'iam_policy_evidence', 'iam_key_perturbation']),
+    ('vpc-network-path-investigation', [
+        'return-path', 'The inter-subnet return path may fail while external egress uses another route.',
+        'return-path', 'The model may show distinct forward and return decisions for the two flows.',
+        'authorization', 'No service response or policy evidence is supplied; authorization remains unknown.',
+        'Route association, stateful SGs, stateless NACLs, egress and cost are distinct layers.',
+        'Adding only the private outbound reply-port rule should change P2, not P1.',
+        'The modeled P2 path changes; service authorization and live reachability remain unknown.',
+        'associations', 'Compare the workload subnets, route-table associations and S3 prefix-list route.',
+    ], ['vpc_path_evidence', 'vpc_path_evidence', 'vpc_return_rule_perturbation']),
+])
+def test_guided_sessions_gate_predictions_and_run_offline_only(
+        tmp_path, monkeypatch, scenario_id, answers, expected_operations):
+    monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
+    scenario, path = learn_cli._resolve_scenario(REPO_ROOT, scenario_id)
+    _, directory = learn_session.create_session(REPO_ROOT, scenario['id'], path, None, None, True)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('offline investigation must not start a subprocess')
+
+    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+    iter_answers = iter(answers)
+    monkeypatch.setattr('builtins.input', lambda _: next(iter_answers))
+    assert learn_cli.run_interactive(REPO_ROOT, directory, scenario) == 0
+    session, events = learn_session.load_session(directory)
+    assert session['status'] == 'completed'
+    types = [event['type'] for event in events]
+    first_prediction = types.index('prediction_committed')
+    first_evidence = types.index('evidence_viewed')
+    assert first_prediction < first_evidence
+    operation_events = [event for event in events if event['type'] == 'operation_completed']
+    assert [event['payload']['operation'] for event in operation_events] == expected_operations
+    perturbation_prediction = next(i for i, event in enumerate(events)
+                                   if event['type'] == 'reflection_recorded'
+                                   and event['step'] == 'perturbation_prediction')
+    perturbation_result = next(i for i, event in enumerate(events)
+                               if event['type'] == 'operation_completed'
+                               and event['payload']['operation'].endswith('_perturbation'))
+    assert perturbation_prediction < perturbation_result
+    assert directory.parent.parent == tmp_path / 'external' / 'labs'
+    report = learn_session.report_markdown(session, events, scenario)
+    assert 'expected:' not in report.lower()
+    assert 'why:' not in report.lower()
+
+
 def test_offline_investigation_never_starts_a_subprocess(tmp_path, monkeypatch):
     monkeypatch.setenv('COLLAB_DOWNLOAD', str(tmp_path / 'external'))
     path = learn_cli.fixture_scenario_path(REPO_ROOT)
